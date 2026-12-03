@@ -1,16 +1,21 @@
 """Desktop Cat: run with  pythonw cat.pyw
 
-Two borderless, always-on-top, per-pixel-alpha Win32 windows (cat and yarn).
+Borderless, always-on-top, per-pixel-alpha Win32 windows (cat, toys, cat tree).
 They never take keyboard focus, have no taskbar button, and the mouse passes
 straight through their transparent pixels.
 """
 import ctypes as C
 import json
 import os
+import queue
+import random
 import sys
+import threading
 import time
 import traceback
+import wave
 import winreg
+import winsound
 from ctypes import wintypes as W
 from pathlib import Path
 
@@ -18,8 +23,11 @@ from pathlib import Path
 # blend pixels, so one thread will do. Must be set before numpy is loaded.
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
+import updater
 from brain import Brain
+from music import Music
 from render import Renderer
+from version import VERSION
 
 ROOT = Path(__file__).resolve().parent
 FROZEN = getattr(sys, "frozen", False)           # running as DesktopCat.exe
@@ -28,6 +36,9 @@ DATA = Path(os.environ["LOCALAPPDATA"]) / "DesktopCat" if FROZEN else ROOT
 DATA.mkdir(parents=True, exist_ok=True)
 SETTINGS = DATA / "settings.json"
 LOG = DATA / "cat.log"
+SOUNDS = {name: ROOT / "sounds" / f"{name}.wav" for name in ("spin", "huh")}
+MEOWS = [ROOT / "sounds" / f"meow{n}.wav" for n in (1, 2, 3)]
+PURR = ROOT / "sounds" / "purr.wav"
 
 user32, gdi32 = C.WinDLL("user32", use_last_error=True), C.WinDLL("gdi32")
 kernel32, dwmapi = C.WinDLL("kernel32", use_last_error=True), C.WinDLL("dwmapi")
@@ -123,6 +134,8 @@ DispatchMessage = api(user32, "DispatchMessageW", LRESULT, P(W.MSG))
 PostQuitMessage = api(user32, "PostQuitMessage", None, C.c_int)
 GetModuleHandle = api(kernel32, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)
 CreateMutex = api(kernel32, "CreateMutexW", W.HANDLE, C.c_void_p, W.BOOL, W.LPCWSTR)
+CloseHandle = api(kernel32, "CloseHandle", W.BOOL, W.HANDLE)
+MessageBox = api(user32, "MessageBoxW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT)
 
 EX_TOPMOST, EX_TRANSPARENT, EX_TOOL, EX_LAYERED, EX_NOACTIVATE = 0x8, 0x20, 0x80, 0x80000, 0x08000000
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -276,7 +289,9 @@ class World:
 class App:
     def __init__(self):
         self.settings = {"size": "Medium", "explore": True, "chase": False,
-                         "hide_fullscreen": True, "ghost": False, "tree": True}
+                         "hide_fullscreen": True, "ghost": False, "tree": True,
+                         "easter_eggs": True, "check_updates": True, "sound": False,
+                         "music": False}
         try:
             self.settings.update(json.loads(SETTINGS.read_text()))
         except (OSError, ValueError):
@@ -296,6 +311,17 @@ class App:
         self.cat = Layer("DesktopCatWindow")
         self.yarn = Layer("DesktopCatWindow", click_through=True)
         self.tree = Layer("DesktopCatWindow", click_through=True)
+        self.item = Layer("DesktopCatWindow", click_through=True)    # mug, toy mouse
+        self.news = queue.SimpleQueue()               # results from the update threads
+        self.update_info = None
+        self.updating = self.asking = False
+        self.restart_to = None
+        self.sounding = None                          # what is playing now
+        self.meowing_until, self.meows = 0.0, 0
+        self.music = Music(ROOT / "sounds" / "music.mp3")
+        self.next_update_check = time.monotonic() + 30
+        if FROZEN:
+            updater.cleanup(sys.executable)
         self.tree_alpha = 0.0
         self.layout = json.loads((ROOT / "frames" / "tree.json").read_text())
         self.hidden = False
@@ -314,6 +340,7 @@ class App:
     def apply_settings(self):
         self.brain.explore = self.settings["explore"]
         self.brain.chase_always = self.settings["chase"]
+        self.brain.easter_eggs = self.settings["easter_eggs"]
         style = GetWindowLong(self.cat.hwnd, -20)
         style = style | EX_TRANSPARENT if self.settings["ghost"] else style & ~EX_TRANSPARENT
         SetWindowLong(self.cat.hwnd, -20, style)
@@ -324,7 +351,7 @@ class App:
 
     def is_fullscreen(self):
         hwnd = GetForegroundWindow()
-        if not hwnd or hwnd in (self.cat.hwnd, self.yarn.hwnd, self.tree.hwnd):
+        if not hwnd or hwnd in (self.cat.hwnd, self.yarn.hwnd, self.tree.hwnd, self.item.hwnd):
             return False
         name = C.create_unicode_buffer(64)
         GetClassName(hwnd, name, 64)
@@ -343,21 +370,56 @@ class App:
         return (here and rect.left <= m.left and rect.top <= m.top
                 and rect.right >= m.right and rect.bottom >= m.bottom)
 
+    def play_sounds(self, audible):
+        """One sound at a time: a trick's own, else a meow, else purring while
+        it loafs or sleeps. Anything interrupted is cut off."""
+        brain, now = self.brain, time.monotonic()
+        meow, brain.meow = brain.meow, False
+        audible = audible and self.settings["sound"]
+        wanted = path = None
+        if audible and meow:
+            path = random.choice(MEOWS)
+            with wave.open(str(path)) as clip:
+                self.meowing_until = now + clip.getnframes() / clip.getframerate()
+            self.meows += 1
+        loafing = brain.data.get("loafed") or brain.data.get("then") == "loafed"    # being moved
+        if not audible:
+            self.meowing_until = 0.0
+        elif brain.state in SOUNDS and brain.pose != ("huh", 0):     # "huh?" waits for the mouth
+            wanted, path = (brain.state, id(brain.data)), SOUNDS[brain.state]
+        elif now < self.meowing_until:
+            wanted = ("meow", self.meows)
+        elif brain.state in ("loaf", "sleep") or loafing:
+            wanted, path = ("purr",), PURR
+        if wanted == self.sounding:
+            return
+        if wanted is None:
+            winsound.PlaySound(None, 0)
+        else:
+            flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
+            winsound.PlaySound(str(path), flags | (winsound.SND_LOOP if wanted == ("purr",) else 0))
+        self.sounding = wanted
+
     def tick(self):
         now = time.monotonic()
         dt = min(now - self.last, 0.08)
         self.last = now
+        self.update_tick(now)
         if now >= self.next_check:
             self.next_check = now + 1.0
             self.fullscreen = self.settings["hide_fullscreen"] and self.is_fullscreen()
             if not self.menu_open:                    # stay above other topmost windows
                 self.tree.raise_()                    # bottom of our three
                 self.yarn.raise_()
+                self.item.raise_()
                 self.cat.raise_()
         if self.hidden or self.fullscreen:
             self.cat.hide()
             self.yarn.hide()
             self.tree.hide()
+            self.item.hide()
+            self.play_sounds(False)
+            self.music.set(False)
             return
 
         if self.press and self.brain.state != "drag":
@@ -366,9 +428,13 @@ class App:
                 self.brain.pick_up()
         brain = self.brain
         brain.update(dt)
+        self.play_sounds(True)
+        self.music.set(self.settings["music"])
         self.place_tree(dt)
-        steady = not self.press and self.tree_alpha in (0.0, 1.0)
-        if steady and brain.state in ("sit", "sleep", "stretch", "loaf", "groom"):
+        steady = (not self.press and self.tree_alpha in (0.0, 1.0)
+                  and not (brain.item and brain.item["falling"]))
+        if steady and brain.state in ("sit", "sleep", "stretch", "loaf", "groom",
+                                      "huh", "roll", "knead"):
             interval = 45                              # idle cheaply
         elif steady and brain.state == "walk":
             interval = 30                              # slow enough to need fewer redraws
@@ -388,6 +454,87 @@ class App:
                            round(brain.yarn["y"] - radius - side / 2))
         else:
             self.yarn.hide()
+        thing = brain.item
+        if thing:
+            picture = self.renderer.item(thing["kind"], thing["facing"])
+            h, w = picture.shape[:2]
+            fade = 1.0 if thing["life"] is None else min(1.0, max(0.0, thing["life"] - thing["age"]))
+            self.item.show(picture, round(thing["x"] - w / 2), round(thing["y"] - h),
+                           round(255 * fade))
+        else:
+            self.item.hide()
+
+    # ----------------------------------------------------------- updates
+    def in_background(self, kind, work, *extra):
+        def run():
+            try:
+                result, error = work(), None
+            except Exception as problem:             # offline, rate limit, bad file...
+                result, error = None, str(problem)
+            self.news.put((kind, result, error, *extra))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def check_for_updates(self, by_hand):
+        self.in_background("checked", updater.check, by_hand)
+
+    def update_tick(self, now):
+        if FROZEN and self.settings["check_updates"] and now >= self.next_update_check:
+            self.next_update_check = now + 6 * 3600
+            self.check_for_updates(False)
+        if self.asking or self.news.empty():         # a message box is already open
+            return
+        kind, result, error, *extra = self.news.get()
+        if kind == "checked":
+            by_hand = extra[0]
+            if result:
+                if by_hand:
+                    self.update_info = result
+                    self.offer_update()
+                elif result != self.update_info:     # mention each version once
+                    self.update_info = result
+                    self.brain.say("update ready!", 5.0)
+                    self.brain.emit("!", 45, 125, 3.0)
+            elif by_hand:
+                self.tell("Couldn't check for updates.\n\n" + error if error
+                          else f"You have the latest version ({VERSION}).")
+        else:                                        # "downloaded"
+            self.updating = False
+            if error:
+                self.tell("The update could not be downloaded.\n\n" + error)
+                return
+            try:
+                updater.install(result, sys.executable)
+            except OSError:                          # e.g. a folder we can't write to
+                self.tell("The update could not replace the app here. "
+                          "Opening the download page instead.")
+                os.startfile(updater.PAGE)
+                return
+            self.restart_to = sys.executable
+            PostQuitMessage(0)
+
+    def tell(self, text, buttons=0x40):
+        """A message box; returns the button pressed."""
+        self.asking = True
+        try:
+            return MessageBox(None, text, "Desktop Cat", buttons | 0x40000)    # on top
+        finally:
+            self.asking = False
+
+    def offer_update(self):
+        info = self.update_info
+        if self.updating:
+            return
+        if not FROZEN or not info["url"]:
+            os.startfile(updater.PAGE)
+            return
+        question = (f"Version {info['version']} is available (you have {VERSION}).\n\n"
+                    f"Download it ({info['size'] / 1e6:.0f} MB) and restart the cat?")
+        if self.tell(question, 0x4 | 0x20) == 6:     # Yes
+            self.updating = True
+            self.brain.say("fetching...", 4.0)
+            self.in_background("downloaded",
+                               lambda: updater.download(info, DATA / "update.exe"))
 
     def place_tree(self, dt):
         """The cat tree lives in the far right corner, but only shows up when
@@ -444,10 +591,10 @@ class App:
         actions = {}
         menu = CreatePopupMenu()
 
-        def item(label, action, checked=False):
+        def item(label, action, checked=False, into=menu):
             ident = len(actions) + 1
             actions[ident] = action
-            AppendMenu(menu, 0x8 if checked else 0, ident, label)
+            AppendMenu(into, 0x8 if checked else 0, ident, label)
 
         def line():
             AppendMenu(menu, 0x800, 0, None)
@@ -475,6 +622,13 @@ class App:
             item("Wake up", brain.wake)
         else:
             item("Go to sleep", brain.sleep)
+        tricks = CreatePopupMenu()
+        for label, action in (("Spin!", brain.spin), ("Huh?", brain.huh),
+                              ("Belly rub", brain.roll), ("Make biscuits", brain.knead),
+                              ("Bring me a present", brain.gift),
+                              ("Knock the mug over", brain.knock_mug)):
+            item(label, action, into=tricks)
+        AppendMenu(menu, 0x10, tricks, "Tricks")      # destroyed along with the menu
         line()
         item("Always chase my mouse", lambda: flip("chase"), st["chase"])
         item("Show cat tree", lambda: flip("tree"), st["tree"])
@@ -482,10 +636,18 @@ class App:
         item("Hide during full-screen apps", lambda: flip("hide_fullscreen"), st["hide_fullscreen"])
         item("Ghost mode: clicks pass through\tCtrl+Alt+G", lambda: flip("ghost"), st["ghost"])
         item("Start with Windows", self.toggle_startup, self.starts_with_windows())
+        item("Sounds", lambda: flip("sound"), st["sound"])
+        item("Background music", lambda: flip("music"), st["music"])
+        item("Surprise me with easter eggs", lambda: flip("easter_eggs"), st["easter_eggs"])
+        item("Check for updates automatically", lambda: flip("check_updates"), st["check_updates"])
         line()
         for name in SIZES:
             item(f"Size: {name}", lambda n=name: resize(n), st["size"] == name)
         line()
+        if self.update_info:
+            item(f"Update to version {self.update_info['version']}...", self.offer_update)
+        else:
+            item(f"Check for updates (version {VERSION})", lambda: self.check_for_updates(True))
         item("Hide / show\tCtrl+Alt+H", self.toggle_hidden)
         item("Quit\tCtrl+Alt+Q", lambda: PostQuitMessage(0))
 
@@ -560,14 +722,20 @@ def main():
     mutex = CreateMutex(None, False, "DesktopCat.single")
     if C.get_last_error() == 183:                            # already running
         return 0
+    app = None
     try:
-        return App().run()
+        app = App()
+        return app.run()
     except Exception:
         with LOG.open("a") as log:
             log.write(traceback.format_exc())
         raise
     finally:
-        del mutex
+        if app:
+            app.music.close()
+        CloseHandle(mutex)                  # let the next cat (or the update) start
+        if app and app.restart_to:
+            updater.restart(app.restart_to)
 
 
 if __name__ == "__main__":

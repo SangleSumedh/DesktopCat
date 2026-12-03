@@ -29,12 +29,14 @@ def main():
         make_icon(icon)
         frames = tmp / "frames"          # only what the app loads
         shutil.copytree(ROOT / "frames", frames, ignore=shutil.ignore_patterns("_*"))
+        add = ";" if sys.platform == "win32" else ":"
         PyInstaller.__main__.run([
             str(ROOT / "cat.pyw"),
             "--name", "DesktopCat", "--onefile", "--noconsole", "--noconfirm", "--clean",
             "--icon", str(icon),
             "--paths", str(ROOT),
-            "--add-data", f"{frames}{';' if sys.platform == 'win32' else ':'}frames",
+            "--add-data", f"{frames}{add}frames",
+            "--add-data", f"{ROOT / 'sounds'}{add}sounds",
             "--exclude-module", "tkinter",
             "--distpath", str(ROOT / "dist"),
             "--workpath", str(tmp / "work"),

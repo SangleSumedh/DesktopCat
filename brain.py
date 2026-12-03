@@ -5,6 +5,7 @@ Coordinates are screen pixels; (x, y) is the point between the cat's paws.
 cursor(), idle_seconds(), tree() -> (x of the cat tree's left trunk, floor y) or None.
 Platforms with a negative id are the shelves of the cat tree.
 """
+import bisect
 import math
 import random
 
@@ -20,6 +21,19 @@ BAT_REACH = 106         # ball x minus cat x when the paw taps it
 # frame 1 of the art has mangled hind legs, so it is skipped
 STRETCH = [(0, .6), (2, .55), (3, 1.4), (2, .45), (4, .8)]
 RESTING = ("sit", "loaf", "sleep", "groom")
+CIRCLES = 3             # times round the cat with the pointer to make it spin
+# the four views of a turn (front, right, back, left): pose and which way it faces
+TURN = ((("spin", 0), 1), (("spin", 1), 1), (("spin", 2), 1), (("spin", 1), -1))
+SPIN_TIME = 3.5         # each of the two spins
+SPIN_PAUSE = 1.3        # the startled look between them
+# (start, end) of every note in one spin of sounds/spin.wav; the second spin repeats
+# them SPIN_TIME + SPIN_PAUSE later. The cat turns only while a note is sounding.
+BEATS = ((0.00, .11), (.14, .26), (.29, .41), (.44, .55), (.58, .71),
+         (.87, .99), (1.02, 1.14), (1.16, 1.28), (1.31, 1.43), (1.45, 1.57), (1.60, 1.72),
+         (1.75, 1.86), (1.89, 2.01), (2.04, 2.16), (2.19, 2.30), (2.33, 2.46),
+         (2.62, 2.74), (2.77, 2.89), (2.91, 3.03), (3.06, 3.18), (3.20, 3.32), (3.35, 3.48))
+BREAK = 0.08            # a silence longer than this is a stop, not just the next note
+SLEEP = (180, 420)      # seconds asleep in one go
 
 
 class Brain:
@@ -42,7 +56,11 @@ class Brain:
         self.lift = 0.0               # little hops that don't leave the current state
         self.particles = []
         self.bubble, self.bubble_t = "", 0.0
+        self.meow = False             # set when it has something to say aloud
         self.yarn = None              # dict(x, y, vx, spin)
+        self.item = None              # mug, spill or toy mouse lying about
+        self.easter_eggs = True       # tricks that set themselves off
+        self._circle = (None, 0.0, 0.0)       # pointer angle, total turned, since when
         self.clicks = []
         self.taps = 0                 # taps in the current quick run
         self.zoom_left = 0
@@ -54,10 +72,9 @@ class Brain:
         self._last_idle = 0.0
         self.last_touch = 0.0         # when someone last paid attention
         self.next = {"chase": 150.0, "love": 6.0, "startle": 15.0, "curious": 10.0,
-                     "stalk": 240.0}
+                     "stalk": 240.0, "belly": 20.0, "spin": 0.0}
         self.teasing = 0.0            # how long the pointer has played near the cat
         self._enter_sit(3.0)
-        self.say("mrrp!")
 
     # ------------------------------------------------------------ helpers
     def set_state(self, state, **data):
@@ -65,6 +82,8 @@ class Brain:
         self.sx = self.sy = 1.0
         if state != "play":
             self.yarn = None
+        if self.item and self.item["life"] is None and state != "mug" and not self.item["falling"]:
+            self.item = None          # interrupted before it got to the mug
 
     def say(self, text, seconds=1.6):
         self.bubble, self.bubble_t = text, seconds
@@ -108,7 +127,7 @@ class Brain:
     # ------------------------------------------------------- things to do
     def _enter_sit(self, seconds=None):
         self.set_state("sit", dur=seconds or self.rng.uniform(3, 8),
-                       blink=self.rng.uniform(1, 3), love=None, yawn=0.0)
+                       blink=self.rng.uniform(1, 3), love=None, yawn=0.0, tilt=0.0)
 
     def walk_to(self, x, run=False, then=None):
         x = self.clamp_x(x)
@@ -173,19 +192,20 @@ class Brain:
         if self.platform is not None and not self.on_tree():   # nap on the taskbar
             self.get_down(then="sleep")
         else:
-            self.set_state("sleep", dur=self.rng.uniform(30, 90), z=1.0)
+            self.set_state("sleep", dur=self.rng.uniform(*SLEEP), z=1.0)
+
+    def belly_nap(self):
+        self.set_state("sleep", dur=self.rng.uniform(*SLEEP), z=1.0, belly=True)
 
     def loaf(self):
-        self.set_state("loaf", dur=self.rng.uniform(8, 20), purr=2.0)
+        self.set_state("loaf", dur=self.rng.uniform(8, 20))
 
     def groom(self):
         if self._busy():
             return
-        self.say("*lick lick*", 1.4)
         self.set_state("groom", dur=self.rng.uniform(3.5, 6))
 
     def wake(self):
-        self.say("*yawn*")
         self.stretch()
 
     def play(self):
@@ -205,7 +225,6 @@ class Brain:
     def chase(self, seconds=None):
         if self._busy():
             return
-        self.say("!", 0.9)
         self.leaps = 2                # then it loses interest (unless always chasing)
         self.set_state("chase", until=self.clock + (seconds or self.rng.uniform(4, 6)),
                        dist=0.0, cool=0.25, running=True)
@@ -256,7 +275,6 @@ class Brain:
     def _calm(self):
         self.next["chase"] = max(self.next["chase"], self.clock + 240)
         self.next["stalk"] = max(self.next["stalk"], self.clock + 300)
-        self.say("purr~ got it!", 1.8)
         self.hearts(2)
         self._enter_sit(7)
 
@@ -273,7 +291,6 @@ class Brain:
         if self.platform is not None:
             self.get_down(then="zoomies")     # start once on the floor
             return
-        self.say("!!", 1.0)
         self.zoom_left = self.rng.randint(3, 5)
         self._zoom_leg()
 
@@ -288,6 +305,123 @@ class Brain:
             self.get_down(then="come")
         else:
             self.walk_to(cx, run=run, then="meow")
+
+    # ------------------------------------------------------------ tricks
+    def spin(self):
+        """The spinning cat."""
+        if self._busy():
+            return
+        self.set_state("spin", note=None, was=self.facing)
+
+    def huh(self):
+        if self._busy():
+            return
+        self.emit("?", 45, 125, 2.0)
+        self.set_state("huh")
+
+    def roll(self):
+        """Flop over and show the belly."""
+        if self._busy():
+            return
+        if self.on_tree():
+            self.get_down(then="roll")
+            return
+        self.set_state("roll", dur=self.rng.uniform(6, 9))
+
+    def knead(self, then=None):
+        """Make biscuits."""
+        if self._busy():
+            return
+        self.set_state("knead", dur=self.rng.uniform(3.5, 5), then=then)
+
+    def gift(self):
+        """Fetch the toy mouse over to the pointer."""
+        if self._busy():
+            return
+        if self.platform is not None:
+            self.get_down(then="gift")
+            return
+        cx, _ = self.world.cursor()
+        side = 1 if cx >= self.x else -1
+        spot = cx - side * 90 * self.s
+        self.walk_to(spot, run=abs(spot - self.x) > 400 * self.s, then="present")
+
+    def present(self):
+        cx, _ = self.world.cursor()
+        self.face(cx - self.x)
+        self._enter_sit(7)
+        self.meow = True
+        self.item = dict(kind="mouse", x=self.clamp_x(self.x + self.facing * 70 * self.s),
+                         y=self.y, vx=0.0, vy=0.0, age=0.0, life=20.0, falling=False,
+                         facing=self.facing)
+        self.hearts(3)
+
+    def knock_mug(self):
+        """Look at you. Push the mug off. Look at you again."""
+        if self._busy():
+            return
+        if self.on_tree():
+            self.get_down(then="knock_mug")
+            return
+        s = self.s
+        edge = None
+        p = self.current_platform() if self.platform is not None else None
+        if p and p[2] - p[1] > 220 * s:                # up on a window: push it off the edge
+            side = 1 if p[2] - self.x < self.x - p[1] else -1
+            edge = p[2] if side > 0 else p[1]
+            spot = edge - side * (BAT_REACH + 20) * s
+            if abs(spot - self.x) > 4:
+                self.walk_to(spot, then="knock_mug")
+                return
+        else:
+            side = self.facing
+            if self.clamp_x(self.x + side * 180 * s) != self.x + side * 180 * s:
+                side = -side
+        self.face(side)
+        self.set_state("mug", pushes=0, edge=edge)
+        self.item = dict(kind="mug", x=self.x + side * (BAT_REACH - 4) * s, y=self.y, vx=0.0,
+                         vy=0.0, age=0.0, life=None, falling=False, facing=side)
+
+    def _spill(self):
+        self.item.update(kind="spill", falling=False, vx=0.0, vy=0.0, age=0.0, life=6.0)
+
+    def _update_item(self, dt):
+        item = self.item
+        item["age"] += dt
+        if item["falling"]:
+            item["vy"] += GRAVITY * self.s * dt
+            floor = self.world.floor_at(item["x"], item["y"])
+            item["y"] = min(floor, item["y"] + item["vy"] * dt)
+            item["x"] += item["vx"] * dt
+            if item["y"] >= floor:
+                self._spill()
+        elif item["life"] is not None and item["age"] > item["life"]:
+            self.item = None
+
+    def _watch_circles(self):
+        """Has the pointer been drawn round and round the cat?"""
+        last, turned, since = self._circle
+        if not self.easter_eggs or self.state not in RESTING + ("walk",) \
+                or self.clock < self.next["spin"]:
+            self._circle = (None, 0.0, self.clock)
+            return
+        cx, cy = self.world.cursor()
+        dx, dy = cx - self.x, cy - (self.y - 70 * self.s)
+        if not 40 * self.s < math.hypot(dx, dy) < 330 * self.s or self.clock - since > 8:
+            self._circle = (None, 0.0, self.clock)
+            return
+        angle = math.atan2(dy, dx)
+        if last is not None:
+            step = (angle - last + math.pi) % math.tau - math.pi
+            if step * turned < 0 and abs(step) > 0.12:          # changed direction
+                turned, since = step, self.clock
+            else:
+                turned += step
+        self._circle = (angle, turned, since)
+        if abs(turned) >= CIRCLES * math.tau * 0.95:
+            self._circle = (None, 0.0, self.clock)
+            self.next["spin"] = self.clock + 20
+            self.spin()
 
     def climb(self):
         """Jump up to a shelf of the cat tree."""
@@ -321,12 +455,15 @@ class Brain:
         if self.state == "drag":
             return
         if self.hunting:                      # a click on it counts as caught
+            self.meow = True
             self.last_touch = self.clock
             self.clicks = []
             self.caught()
+            self.say("purr~ got it!", 1.8)
             return
         if self.state == "air":
             return
+        self.meow = True
         self.last_touch = self.clock
         quick = bool(self.clicks) and self.clock - self.clicks[-1] < TAP_GAP
         self.taps = self.taps + 1 if quick else 1
@@ -350,18 +487,23 @@ class Brain:
             self.say("prrrrrr~")
             self.emit("note", -45, 110, 1.6)
         self.hearts(3)
-        self.set_state("happy")
+        if self.state != "roll":              # belly rubs: stay put
+            self.set_state("happy")
 
     def pick_up(self):
         self.last_touch = self.clock
         self.platform = None
         self.hunting = False
         self.taps = 0
-        self.say("mew!?", 1.0)
-        self.set_state("drag", trail=[])
+        loafed = self.state == "loaf" or self.data.get("then") == "loafed"
+        self.meow = not loafed                # a loaf is moved without complaint
+        self.set_state("drag", trail=[], way=0, last=self.x, turns=[], loafed=loafed)
 
     def drop(self):
         if self.state != "drag":
+            return
+        if self.data["loafed"]:               # set down, not thrown: it stays a loaf
+            self.fall(then="loafed")
             return
         trail = self.data["trail"]
         vx = vy = 0.0
@@ -370,7 +512,8 @@ class Brain:
             if t1 > t0:
                 vx = max(-1200, min(1200, (x1 - x0) / (t1 - t0)))
                 vy = max(-1200, min(600, (y1 - y0) / (t1 - t0)))
-        self.fall(vx, vy)
+        shaken = self.easter_eggs and len(self.data["turns"]) >= 5
+        self.fall(vx, vy, then="huh" if shaken else None)
 
     # ------------------------------------------------------------ update
     def update(self, dt):
@@ -380,6 +523,8 @@ class Brain:
         for p in self.particles:
             p["age"] += dt
         self.particles = [p for p in self.particles if p["age"] < p["life"]]
+        if self.item:
+            self._update_item(dt)
 
         cx, cy = self.world.cursor()
         speed = math.hypot(cx - self._last_cursor[0], cy - self._last_cursor[1]) / max(dt, 1e-3)
@@ -393,6 +538,7 @@ class Brain:
             self._stay_grounded()
         self.sx = self.sy = 1.0        # squash/stretch is set afresh every tick
         self.lift = 0.0
+        self._watch_circles()
         self._react(speed)
         getattr(self, "_do_" + self.state)(dt)
         # exactly two taps, and no third one followed: go hunting
@@ -426,20 +572,26 @@ class Brain:
         near = math.hypot(cx - self.x, cy - (self.y - 80 * self.s))
 
         if returned:                                     # welcome back!
+            self.meow = True
             self.last_touch = self.clock
-            self.say("mrrow!", 2.0)
             self.hearts(2)
-            self.come_here(run=False)
-        elif speed > 2500 and near < 140 * self.s and self.clock > self.next["startle"] \
-                and self.state != "walk":
+            if self.easter_eggs and self.rng.random() < 0.35:
+                self.gift()
+            else:
+                self.come_here(run=False)
+        elif self.state == "sit" and self.cursor_still > 2.5 and not self.on_tree() \
+                and self.clock > self.next["belly"] and self._on_body(cx - self.x, cy - self.y):
+            self.next["belly"] = self.clock + 120      # a pointer resting on it: belly up
+            self.roll()
+        elif speed > 2500 and abs(self._circle[1]) < math.pi and near < 140 * self.s and self.clock > self.next["startle"] \
+                and self.state not in ("walk", "loaf"):     # a loaf is unbothered
             self.next["startle"] = self.clock + 30
-            self.say("!!", 1.0)
             away = -1 if cx > self.x else 1
             self.face(-away)
             self._take_off(away * 190 * self.s, -640 * self.s, GRAVITY * self.s, "startled")
         elif self.clock - self.last_touch > 900 and idle < 30 and self.state != "sleep":
             self.last_touch = self.clock                 # "hey, look at me"
-            self.say("meow?", 2.5)
+            self.meow = True
             self.emit("?", 45, 125, 2.0)
             self.come_here(run=False)
 
@@ -447,7 +599,6 @@ class Brain:
         if self.platform is not None:
             p = self.current_platform()
             if p is None or abs(p[3] - self.y) > 80:
-                self.say("!", 0.8)
                 self.fall()
             else:
                 self.y = p[3]                  # ride along with the window
@@ -497,6 +648,11 @@ class Brain:
                 "chase": 1.0 if moving else 0,
                 "stalk": 0.5 if prey else 0,
                 "climb": 0.8 if self.world.tree() else 0,
+                "roll": 0.35,
+                "knead": 0.2,
+                "spin": 0.04 if self.easter_eggs else 0,
+                "huh": 0.1 if self.easter_eggs else 0,
+                "knock_mug": 0.06 if self.easter_eggs else 0,
             }
         choice = rng.choices(list(options), list(options.values()))[0]
         if choice in ("walk", "run"):
@@ -508,6 +664,8 @@ class Brain:
             self.walk_to(self.x + distance, run=choice == "run")
         elif choice == "sit":
             self._enter_sit()
+        elif choice == "sleep" and self.platform is None and rng.random() < 0.4:
+            self.knead(then="sleep")                    # biscuits before bed
         elif choice == "up":
             self.jump_to(*rng.choice(reachable))
         elif choice == "down":
@@ -534,7 +692,6 @@ class Brain:
             d["blink"] = self.rng.uniform(2, 5)
             if self.energy < 0.45 and self.rng.random() < 0.35:
                 d["yawn"] = 1.4
-                self.say("*yawn*", 1.4)
         frame = 0 if d["blink"] >= 0 else 1 if d["blink"] > -.05 else 2 if d["blink"] > -.13 else 3
 
         # a slow blink is how a cat says it loves you
@@ -556,18 +713,16 @@ class Brain:
                 and self.clock > self.next["curious"]:
             self.next["curious"] = self.clock + 18
             self.emit("?", 40, 125, 1.4)
-        self.pose = ("sit", frame)
+            d["tilt"] = 1.4
+        d["tilt"] -= dt
+        self.pose = ("tilt", 0) if d["tilt"] > 0 else ("sit", frame)
         if self.t > d["dur"]:
             self._decide()
 
     def _do_loaf(self, dt):
         d = self.data
-        self.pose = ("sleep", 0)
+        self.pose = ("spin", 1)       # side-on loaf, eyes open: awake, unlike the curled nap
         self.sy = 1 + 0.02 * math.sin(self.clock * 2.2)
-        d["purr"] -= dt
-        if d["purr"] <= 0:
-            d["purr"] = self.rng.uniform(4, 8)
-            self.say("prrr", 1.1)
         if self.t > d["dur"]:
             self._enter_sit(2)
 
@@ -609,10 +764,11 @@ class Brain:
                     self._take_off(self.facing * 380 * self.s, -620 * self.s,
                                    LEAP_GRAVITY * self.s, "zoom", leap=True)
             else:
-                self.say("*pant*")
                 self._enter_sit(4)
+        elif then in ("present", "knock_mug"):
+            getattr(self, then)()
         elif then == "meow":
-            self.say("meow!")
+            self.meow = True
             self._enter_sit(5)
         else:
             self._enter_sit(self.rng.uniform(1.5, 4))
@@ -667,7 +823,7 @@ class Brain:
         top = self.world.top_at(self.x, self.y) + 150 * self.s
         if self.y < top and self.vy < 0:
             self.y, self.vy = top, 0.0
-        self.pose = self._air_pose()
+        self.pose = ("spin", 1) if self.data["then"] == "loafed" else self._air_pose()
 
         if self.vy <= 0:
             return
@@ -689,6 +845,11 @@ class Brain:
         then = self.data.get("then")
         run_on = self.vx
         self.vx = self.vy = 0.0
+        if then == "loafed":                  # no landing bounce: carry on loafing
+            self.next["belly"] = max(self.next["belly"], self.clock + 60)
+            self.loaf()
+            self.pose = ("spin", 1)
+            return
         resume = then in ("chase", "zoom")
         self.set_state("land", then=then, slide=run_on if resume else 0.0)
         self.pose = ("jump", 4)
@@ -724,7 +885,8 @@ class Brain:
             self.rng.choice([self.groom, self._enter_sit])()
         elif then == "come":
             self.come_here()
-        elif then in ("sleep", "climb", "play", "zoomies", "chase"):
+        elif then in ("sleep", "climb", "play", "zoomies", "chase", "huh", "roll",
+                      "gift", "knock_mug", "belly_nap"):
             getattr(self, then)()
         else:
             self._enter_sit(self.rng.uniform(1, 3))
@@ -742,7 +904,6 @@ class Brain:
         d["cool"] -= dt
         calm = self.chase_always and self.cursor_still > 3 and abs(dx) < 90 * s
         if calm or (self.clock > d["until"] and not self.chase_always):
-            self.say("mew~")
             self._enter_sit(3)
             return
         high = up > 90 * s
@@ -783,16 +944,28 @@ class Brain:
 
     def _do_sleep(self, dt):
         d = self.data
+        if "belly" not in d:                  # curled up, or on its back: a coin toss
+            d["belly"] = self.rng.random() < 0.5
+            if d["belly"] and self.on_tree():     # shelves are too narrow to sprawl on
+                self.get_down(then="belly_nap")
+                return
         if self.t < 0.8:                      # settle down first
-            self.pose = ("jump", 0)
-            self.sy = 1 - 0.08 * self.t / 0.8
+            if d["belly"]:
+                self.pose = ("roll", 0)
+            else:
+                self.pose = ("jump", 0)
+                self.sy = 1 - 0.08 * self.t / 0.8
             return
-        self.pose = ("sleep", (0, 1, 2, 1)[int(self.t / 1.4) % 4])
+        if d["belly"]:
+            self.pose = ("roll", 3)
+        else:
+            self.pose = ("sleep", (0, 1, 2, 1)[int(self.t / 1.4) % 4])
         self.sy = 1 + 0.022 * math.sin(self.t * 1.9)
         d["z"] -= dt
         if d["z"] <= 0:
             d["z"] = 1.15
-            self.emit("z", self.facing * 45, 85, 2.6)
+            x, y = (62, 50) if d["belly"] else (45, 85)       # above the head
+            self.emit("z", self.facing * x, y, 2.6)
         if self.t > d["dur"] and self.world.idle_seconds() < 120:
             self.wake()
 
@@ -806,14 +979,24 @@ class Brain:
     def _do_drag(self, dt):
         cx, cy = self.world.cursor()
         old = self.x
-        self.x, self.y = cx, cy + 95 * self.s
+        loafed = self.data["loafed"]
+        self.x, self.y = cx, cy + (40 if loafed else 95) * self.s    # held by its middle
         if abs(self.x - old) > 2:
             self.face(self.x - old)
-        trail = self.data["trail"]
+        d = self.data
+        if abs(self.x - d["last"]) > 14 * self.s:            # count quick changes of direction
+            way = 1 if self.x > d["last"] else -1
+            if way == -d["way"]:
+                d["turns"] = [t for t in d["turns"] if self.clock - t < 1.5] + [self.clock]
+            d["way"], d["last"] = way, self.x
+        trail = d["trail"]
         trail.append((self.clock, self.x, self.y))
         del trail[:-6]
-        self.pose = ("jump", 1)
-        self.sy = 1 + 0.05 + 0.025 * math.sin(self.clock * 9)
+        if loafed:
+            self.pose = ("spin", 1)
+        else:
+            self.pose = ("jump", 1)
+            self.sy = 1 + 0.05 + 0.025 * math.sin(self.clock * 9)
 
     def _phase(self, name, **extra):
         self.data.update(phase=name, p=0.0, hit=False, **extra)
@@ -826,7 +1009,6 @@ class Brain:
     def _after_touch(self):
         """What a cat does next with a toy: it varies."""
         if self.data["hits"] <= 0:
-            self.say("purr~")
             self.rng.choice([self.groom, self.loaf, self._enter_sit])()
         else:
             self._phase("watch", wait=self.rng.uniform(0.3, 1.3))
@@ -906,3 +1088,90 @@ class Brain:
                 self._kick(70, 140)
             if d["p"] > 0.8:
                 self._after_touch()
+
+    # ------------------------------------------------------- trick states
+    def _do_spin(self, dt):
+        """Spin, stop to stare, then spin again."""
+        d = self.data
+        second = self.t - SPIN_TIME - SPIN_PAUSE
+        if SPIN_TIME <= self.t and second < 0:           # the pause between them
+            self.pose, self.facing = ("surprise", 0), d["was"]
+            return
+        u = self.t if self.t < SPIN_TIME else second
+        if u >= SPIN_TIME:
+            self.facing = d["was"]
+            self._enter_sit(3)
+            return
+        number = bisect.bisect_right(BEATS, (u, math.inf)) - 1       # note under way or just over
+        start, end = BEATS[number]
+        following = BEATS[number + 1][0] if number + 1 < len(BEATS) else SPIN_TIME
+        if u >= end and following - end > BREAK:         # the music stops, so does the cat
+            self.pose, self.facing = TURN[0]
+            return
+        part = min(0.999, (u - start) / (end - start))
+        self.pose, self.facing = TURN[(number * 2 + 1 + int(part * 2)) % 4]    # half a turn a note
+        bounce = math.sin(math.pi * part)
+        self.sx, self.sy = 1 - 0.08 * bounce, 1 + 0.05 * bounce
+        self.lift = 9 * self.s * bounce
+        beat = (self.t >= SPIN_TIME, number)
+        if number % 3 == 0 and d["note"] != beat:
+            d["note"] = beat
+            self.emit("note", self.rng.uniform(-70, 70), self.rng.uniform(70, 120), 1.2)
+
+    def _do_huh(self, dt):
+        # a blank stare, then the head tilts
+        for frame, until in ((0, .5), (1, 1.1), (2, 1.7), (3, 2.8)):
+            if self.t < until:
+                self.pose = ("huh", frame)
+                return
+        self._enter_sit(2)
+
+    def _do_roll(self, dt):
+        d = self.data
+        left = d["dur"] - self.t
+        if self.t < 0.5 or left < 0.5:
+            frame = 0                                    # lying, on the way over or back
+        elif left < 3:
+            frame = 3                                    # flat out, eyes shut
+            self.sy = 1 + 0.02 * math.sin(self.t * 2.4)
+        else:
+            frame = 1 if int(self.t / 0.7) % 2 else 2    # wriggle
+        self.pose = ("roll", frame)
+        if left <= 0:
+            self._enter_sit(3)
+
+    def _do_knead(self, dt):
+        self.pose = ("knead", int(self.t / 0.32) % 4)
+        self.sy = 1 - 0.015 * abs(math.sin(self.t * math.pi / 0.32))
+        if self.t > self.data["dur"]:
+            if self.data["then"] == "sleep":
+                self.set_state("sleep", dur=self.rng.uniform(*SLEEP), z=1.0)
+            else:
+                self._enter_sit()
+
+    def _do_mug(self, dt):
+        """Three slow pushes, with a long look at you in between."""
+        d, item = self.data, self.item
+        starts = (1.4, 2.8, 4.2)
+        self.pose = ("sit", 0)
+        for number, start in enumerate(starts):
+            u = self.t - start
+            if 0 <= u < 0.7:
+                self.pose = ("bat", 0) if 0.2 <= u < 0.55 else ("pounce", 4)
+                if u >= 0.28 and d["pushes"] == number and item:
+                    d["pushes"] += 1
+                    self._push_mug(last=number == len(starts) - 1)
+        if 5.2 < self.t < 6.4:
+            self.pose = ("sit", 2)                        # slow blink: no regrets
+        if self.t > 7:
+            self._enter_sit(3)
+
+    def _push_mug(self, last):
+        item, edge, side = self.item, self.data["edge"], self.facing
+        if not last:
+            item["x"] += side * 7 * self.s
+        elif edge is None:
+            item["x"] += side * 12 * self.s
+            self._spill()
+        else:
+            item.update(x=edge + side * 14 * self.s, vx=side * 40 * self.s, falling=True)

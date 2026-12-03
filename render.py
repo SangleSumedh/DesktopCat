@@ -87,7 +87,7 @@ class Renderer:
         """BGRA premultiplied uint8 array of shape (h, w, 4)."""
         anim, index = brain.pose
         # Cross-fade between different poses; walk/run cycles stay crisp.
-        key = (anim, index if anim in ("sleep", "stretch", "pounce") else 0)
+        key = (anim, index if anim in ("sleep", "stretch", "pounce", "roll", "huh") else 0)
         body = self._body(brain.pose, brain.facing, brain.sx, brain.sy)
         if key != self.key:
             quick = {anim, self.key[0] if self.key else anim} & {"jump", "run", "pounce", "bat"}
@@ -95,6 +95,8 @@ class Renderer:
             self.fade_len = self.fade
             self.key = key
         self.shown = body
+        if brain.state == "spin":                   # turning must stay crisp
+            self.fade = 0.0
         if self.fade > 0 and self.previous is not None:
             a = int(256 * (1 - self.fade / self.fade_len))
             body = ((self.previous.astype(np.uint16) * (256 - a) +
@@ -182,6 +184,15 @@ class Renderer:
         if name not in self.props:
             self.props[name] = _clamped(self.sprites[name, 0])
         return self.props[name]
+
+    def item(self, kind, facing):
+        """The mug, its spill or the toy mouse."""
+        if (kind, facing) not in self.props:
+            img = self.sprites[kind, 0]
+            if facing < 0:
+                img = img.transpose(Image.FLIP_LEFT_RIGHT)
+            self.props[kind, facing] = _clamped(img)
+        return self.props[kind, facing]
 
     def yarn(self, spin):
         """The rolling yarn ball, same format as frame()."""

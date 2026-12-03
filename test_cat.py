@@ -1,7 +1,11 @@
 """Headless checks: python test_cat.py  (no windows are opened)."""
+import math
 import random
+import wave
 
-from brain import Brain
+import numpy as np
+
+from brain import BEATS, SPIN_PAUSE, SPIN_TIME, Brain
 from render import Renderer
 
 
@@ -225,6 +229,211 @@ def main():
             assert brain.pose in renderer.sprites, brain.pose
     assert {"pounce", "bat", "play"} <= poses, poses
 
+    # every trick runs its course and leaves the cat sitting
+    def settle(cat, limit=20):
+        for _ in range(int(60 * limit)):
+            cat.update(1 / 60)
+            seen.add(cat.state)
+            assert cat.pose in renderer.sprites, cat.pose
+            assert 0.8 < cat.sx < 1.2 and 0.8 < cat.sy < 1.2, (cat.state, cat.sx, cat.sy)
+            if cat.state == "sit":
+                return
+        raise AssertionError((cat.state, cat.data))
+
+    world.windows, world.has_tree, world.mouse = [], False, (1500, 300)
+
+    def fresh_cat(seed=21):
+        cat = Brain(world, 1.0, random.Random(seed))
+        cat.platform, cat.x, cat.y = None, 900, 1032
+        cat._enter_sit(60)
+        return cat
+
+    for trick in ("spin", "huh", "roll", "knead", "gift", "knock_mug"):
+        cat = fresh_cat()
+        getattr(cat, trick)()
+        for _ in range(30):
+            cat.update(1 / 60)
+        renderer.frame(cat, 0.1)
+        if cat.item:
+            renderer.item(cat.item["kind"], cat.item["facing"])
+        settle(cat)
+        if trick == "gift":
+            assert cat.item["kind"] == "mouse", cat.item
+        if trick == "knock_mug":
+            assert cat.item["kind"] == "spill", cat.item
+        for _ in range(60 * 25):
+            cat.update(1 / 60)
+        assert cat.item is None or cat.state == "mug", (trick, cat.item)
+
+    # spin, a startled look, spin again; never a "huh?"
+    cat = fresh_cat()
+    cat.spin()
+    story = []
+    for _ in range(60 * 12):
+        cat.update(1 / 60)
+        step = (cat.state, "stare" if cat.pose[0] == "surprise" else "turn")
+        if not story or story[-1] != step:
+            story.append(step)
+        if cat.state == "sit":
+            break
+    assert [s for s in story] == [("spin", "turn"), ("spin", "stare"), ("spin", "turn"),
+                                  ("sit", "turn")], story
+
+    # the turning is timed to the notes in the sound file
+    with wave.open("sounds/spin.wav") as clip:
+        rate = clip.getframerate()
+        loud = np.abs(np.frombuffer(clip.readframes(clip.getnframes()), np.int16).astype(int))
+    loud = loud.reshape(-1, 2).max(1) > 5000
+    second = SPIN_TIME + SPIN_PAUSE
+    for start, end in BEATS:
+        for offset in (0, second):
+            a, b = int((start + offset + .02) * rate), int((end + offset - .02) * rate)
+            assert loud[a:b].mean() > .5, ("no note here", start + offset)
+    assert not loud[int((SPIN_TIME + .05) * rate):int((second - .05) * rate)].any()
+    cat = fresh_cat()
+    cat.spin()
+    views = []
+    for _ in range(int(1000 * SPIN_TIME) - 1):
+        cat.update(.001)
+        view = (cat.pose, cat.facing)
+        if not views or views[-1][1] != view:
+            views.append((cat.t, view))
+    onsets = [start for start, _ in BEATS[1:]]
+    missed = [o for o in onsets if not any(o - .002 <= t <= o + .004 for t, _ in views)]
+    assert not missed, missed
+    assert cat.pose == ("spin", 0)
+
+    # one nap lasts minutes
+    cat = fresh_cat()
+    cat.sleep()
+    for _ in range(30 * 170):
+        cat.update(1 / 30)
+    assert cat.state == "sleep", cat.state
+
+    # naps are curled up or belly up, about half each
+    belly = 0
+    for seed in range(200):
+        cat = fresh_cat(seed)
+        cat.sleep()
+        for _ in range(60):
+            cat.update(1 / 30)
+        assert cat.pose[0] == ("roll" if cat.data["belly"] else "sleep"), cat.pose
+        belly += cat.data["belly"]
+    assert 70 < belly < 130, belly
+    print(f"belly-up naps: {belly} of 200")
+
+    # speech bubbles come only from clicking the cat
+    for trick in ("spin", "huh", "roll", "knead", "gift", "knock_mug", "groom", "loaf",
+                  "sleep", "wake", "stretch", "play", "chase", "zoomies", "come_here"):
+        cat = fresh_cat()
+        cat.bubble_t = 0.0
+        getattr(cat, trick)()
+        for _ in range(30 * 20):
+            cat.update(1 / 30)
+            assert cat.bubble_t == 0, (trick, cat.state, cat.bubble)
+    cat = fresh_cat()
+    cat.pet()
+    assert cat.bubble_t > 0 and cat.bubble
+
+    # a loaf can be moved about and stays a loaf, even after resting the pointer on it
+    cat = fresh_cat()
+    cat.clock = 30.0
+    cat.loaf()
+    world.mouse = (900, 1000)
+    for _ in range(30 * 4):
+        cat.update(1 / 30)
+    assert cat.state == "loaf", cat.state
+    cat.pick_up()
+    for i in range(60):
+        world.mouse = (900 - i * 8 + (50 if (i // 5) % 2 else 0), 600)     # even shaken
+        cat.update(1 / 60)
+        assert cat.state == "drag" and cat.pose == ("spin", 1), (cat.state, cat.pose)
+    cat.drop()
+    for _ in range(60 * 3):
+        cat.update(1 / 60)
+        assert cat.state in ("air", "loaf") and cat.pose == ("spin", 1), (cat.state, cat.pose)
+    assert cat.state == "loaf" and cat.y == 1032 and abs(cat.x - world.mouse[0]) < 5, (cat.x, cat.y)
+    world.mouse = (1500, 300)
+
+    # a loaf never looks like a nap
+    cat = fresh_cat()
+    cat.loaf()
+    cat.update(1 / 30)
+    assert cat.pose[0] not in ("sleep", "roll"), cat.pose
+
+    # from the cat tree: curl up there, or hop down to sleep belly up
+    world.has_tree = True
+    ident, x1, x2, y = world.shelves[0]
+    down = 0
+    for seed in range(100):
+        cat = fresh_cat(seed)
+        cat.platform, cat.x, cat.y = ident, (x1 + x2) / 2, y
+        cat.sleep()
+        for _ in range(30 * 6):
+            cat.update(1 / 30)
+        assert cat.state == "sleep", (seed, cat.state)
+        if cat.pose[0] == "roll":
+            assert cat.platform is None and cat.y == 1032, (cat.platform, cat.y)
+            down += 1
+        else:
+            assert cat.platform == ident, cat.platform
+    assert 30 < down < 70, down
+    world.has_tree = False
+
+    # on a window the mug goes over the edge and lands on the floor
+    world.windows = [(111, 500, 1100, 700)]
+    cat = fresh_cat()
+    cat.platform, cat.x, cat.y = 111, 800, 700
+    cat._enter_sit(60)
+    cat.knock_mug()
+    fell = False
+    for _ in range(60 * 20):
+        cat.update(1 / 60)
+        fell = fell or bool(cat.item and cat.item["falling"])
+        if cat.item and cat.item["kind"] == "spill":
+            break
+    assert fell and cat.item["y"] == 1032 and cat.platform == 111, (fell, cat.item, cat.platform)
+    world.windows = []
+
+    # circling the pointer round it makes it spin; moving to and fro does not
+    for circling in (True, False):
+        cat = fresh_cat()
+        for i in range(60 * 5):
+            a = i / 60 * math.tau * 0.9
+            world.mouse = (int(900 + 150 * math.cos(a)),
+                           int(962 + 150 * math.sin(a if circling else 0)))
+            cat.update(1 / 60)
+            if cat.state == "spin":
+                break
+        assert (cat.state == "spin") == circling, (circling, cat.state)
+
+    # shaking it while held leaves it puzzled
+    for shaking in (True, False):
+        cat = fresh_cat()
+        cat.pick_up()
+        for i in range(90):
+            world.mouse = (900 + (60 if shaking and (i // 6) % 2 else 0), 800)
+            cat.update(1 / 60)
+        cat.drop()
+        states = set()
+        for _ in range(180):
+            cat.update(1 / 60)
+            states.add(cat.state)
+        assert ("huh" in states) == shaking, (shaking, states)
+
+    # a pointer resting on it gets the belly
+    cat = fresh_cat()
+    cat.clock = 30.0
+    world.mouse = (900, 960)
+    for _ in range(60 * 4):
+        cat.update(1 / 60)
+        if cat.state == "roll":
+            break
+    assert cat.state == "roll", cat.state
+    cat.pet()
+    assert cat.state == "roll"
+    world.windows, world.has_tree = [(111, 500, 1100, 700)], True
+
     # drag and drop onto the window, then close the window under the cat
     brain.pick_up()
     world.mouse = (800, 400)
@@ -237,7 +446,8 @@ def main():
     assert brain.platform is None and brain.y == 1032, (brain.platform, brain.y)
 
     expected = {"sit", "walk", "run", "crouch", "air", "land", "stretch", "sleep",
-                "happy", "drag", "chase", "play", "loaf", "groom", "stalk"}
+                "happy", "drag", "chase", "play", "loaf", "groom", "stalk",
+                "spin", "huh", "roll", "knead", "mug"}
     assert expected <= seen, expected - seen
     print("all checks passed; states exercised:", ", ".join(sorted(seen)))
 

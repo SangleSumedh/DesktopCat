@@ -162,6 +162,57 @@ def standing_frame():
     return place(img, (CANVAS_W - img.width) / 2)
 
 
+# anim: file, frames in the file, which to keep, height of the first frame in base units
+BY_HEIGHT = {
+    "spin": ("cat_loaf_views.png", 3, (0, 1, 2), 76),     # front, side, back
+    "surprise": ("cat_surprise.png", 1, (0,), 115),
+    "back": ("cat_back.webp", 1, (0,), 140),          # spare: not used yet
+    "huh": ("cat_huh_strip.png", 4, (0, 1, 2, 3), 134),
+    "tilt": ("cat_huh.webp", 1, (0,), 138),
+    # frames 1 and 2 dangle the tail below the floor, so they are skipped
+    "roll": ("cat_roll_strip.png", 6, (0, 3, 4, 5), 80),
+    "knead": ("cat_knead_strip.png", 4, (0, 1, 2, 3), 134),
+}
+
+
+def pieces(art, count):
+    """The `count` largest blobs of keyed art, left to right, as boxes and masks."""
+    small = shrink(art, 0.25)
+    blobs = sorted(components(small[..., 3] > 40), key=lambda c: -len(c[0]))[:count]
+    out = []
+    for ys, xs in sorted(blobs, key=lambda c: c[1].min()):
+        mask = np.zeros(small.shape[:2], bool)
+        mask[ys, xs] = True
+        for _ in range(2):                              # grow to keep the soft edges
+            for shift in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                mask |= np.roll(mask, shift, (0, 1))
+        full = np.array(Image.fromarray(mask).resize((art.shape[1], art.shape[0]), Image.NEAREST))
+        only = Image.fromarray(art * full[..., None])
+        out.append(only.crop(only.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox()))
+    return out
+
+
+def by_height(name, count, keep, height):
+    images = pieces(keyed(name), count)
+    k = height * RES / images[0].height
+    out = [Image.fromarray(shrink(np.array(images[i]), k)) for i in keep]
+    return [place(i, (CANVAS_W - i.width) / 2) for i in out]
+
+
+def item(name, width=None, height=None, keep_all=False):
+    """A small prop, `width` or `height` base units big."""
+    art = keyed(name)
+    if keep_all:                                      # a splash is many pieces
+        h, w = art.shape[:2]
+        art[int(h * .86):, int(w * .86):] = 0         # the sparkle mark
+        img = Image.fromarray(art)
+        img = img.crop(img.getchannel("A").point(lambda v: 255 if v > 40 else 0).getbbox())
+    else:
+        img = pieces(art, 1)[0]
+    k = width * RES / img.width if width else height * RES / img.height
+    return Image.fromarray(shrink(np.array(img), k))
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     for old in OUT.glob("*.png"):
@@ -175,11 +226,16 @@ def main():
         frames[anim] = [place(i, CANVAS_W / 2 - p - shift) for i, p in zip(images, points)]
     frames["walk"] = walk_rig.build(standing_frame(), RES)
     frames["bat"] = [bat_frame()]
+    for anim, spec in BY_HEIGHT.items():
+        frames[anim] = by_height(*spec)
 
     for anim, images in frames.items():
         for n, img in enumerate(images):
             img.save(OUT / f"{anim}_{n}.png")
     ball().save(OUT / "yarn_0.png")
+    item("mug.png", height=32).save(OUT / "mug_0.png")
+    item("mug_spilled.png", width=52, keep_all=True).save(OUT / "spill_0.png")
+    item("toy_mouse.png", width=54).save(OUT / "mouse_0.png")
     tree, layout = cat_tree()
     tree.save(OUT / "tree_0.png")
     (OUT / "tree.json").write_text(json.dumps(layout))

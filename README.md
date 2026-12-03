@@ -14,9 +14,31 @@ A cat that lives on your screen, animated from the strips in `art/`.
 | Triple-click | extra purring |
 | Click 6 times quickly | gets annoyed and runs off |
 | Drag and let go | dangles, then falls (you can throw it) |
+| Drag it while it loafs | stays loafed and settles where you put it |
 | Right-click | opens the menu |
 | `Ctrl+Alt+H` | hides or shows the cat |
 | `Ctrl+Alt+G` | ghost mode: all clicks pass through it |
+
+## Tricks and easter eggs
+
+All of these are also in the right-click menu under **Tricks**.
+
+| Do this | The cat |
+|---|---|
+| Circle the pointer around it three times | does the spinning cat: spins, stares, spins again |
+| Pick it up and shake it | lands with a "huh?" |
+| Rest the pointer on it while it sits | rolls over for a belly rub |
+| Come back after a while away | sometimes brings you a toy mouse |
+
+Naps are curled up or belly up, half and half (it hops off the cat tree to sprawl), and last three to seven
+minutes. It also kneads before some naps and, rarely, says "huh?" or pushes a mug over.
+Tick **Sounds** in the menu (off by default) to hear it: purring while it
+loafs or sleeps, a meow when you click or pick it up and when it greets you, and sounds for the
+spin and huh tricks.
+Tick **Background music** (also off by default) for quiet looping music at 3% volume; it pauses
+while the cat is hidden.
+**Surprise me with easter eggs** in the menu turns off the circling, shaking, gift and rare
+random tricks.
 
 On its own it walks, runs, sits, blinks, loafs, grooms, stretches, plays with its ball, chases the
 cursor now and then, climbs the cat tree (it appears in the far right corner only
@@ -30,11 +52,17 @@ full-screen apps, show or hide the cat tree, start with Windows (off by default)
 ## Moods
 
 - Rest the pointer near it while it sits: slow blink, the cat way of saying "I love you"
-- Whip the pointer past it: it jumps back, then chases the pointer until it catches it
+- Whip the pointer past it (unless it is loafing): it jumps back, then chases the pointer until it catches it
 - Come back after a couple of minutes away: it greets you
 - Ignore it for a while: it comes over to ask for attention
 - Wiggle the pointer low down beside it and it may hunt it, once in a while
 - Sometimes it gets the zoomies
+
+## Updates
+
+The `.exe` asks GitHub for the latest release shortly after starting and every six hours
+(turn off with **Check for updates automatically**). It only downloads after you say yes, and
+keeps the file only if it matches the release's SHA-256.
 
 ## Requirements
 
@@ -48,6 +76,8 @@ Windows, Python 3, `pip install pillow numpy`.
 - `brain.py`: behaviour and physics (speeds and habits are tuned here)
 - `render.py`: squash and stretch, cross-fades, hearts, "z"s, speech bubbles
 - `cat.pyw`: the transparent always-on-top window, mouse input and menu
+- `music.py`: the background music player
+- `updater.py`, `version.py`: the update check; `test_updater.py` tests it offline
 - `test_cat.py`: checks that run without opening a window
 - `build.py`: packages everything into `dist/DesktopCat.exe`; the `.exe` keeps its
   settings in `%LOCALAPPDATA%\DesktopCat`
@@ -56,9 +86,24 @@ Windows, Python 3, `pip install pillow numpy`.
 
 Pre-built `DesktopCat.exe` binaries are distributed under [GitHub Releases](https://github.com/SangleSumedh/DesktopCat/releases) rather than committed to `dist/`.
 
+To publish an update: raise `VERSION` in `version.py`, build, then create a release tagged
+`v<VERSION>` with `DesktopCat.exe` attached.
+
 To build `dist/DesktopCat.exe` from source:
 
 ```bash
 pip install pyinstaller pillow numpy
 python build.py
 ```
+
+## Credits
+
+Audio from [Pixabay](https://pixabay.com/) (used under the Pixabay Content License):
+
+- Background music (`sounds/music.mp3`): [Medieval Folk Music](https://pixabay.com/music/modern-classical-medieval-folk-music-505203/) by **Watermelon_Beats**
+- Purr (`sounds/purr.wav`): `purring cat_01` (ID `63402`) by **freesound_community** on Pixabay
+- Meow 1 (`sounds/meow1.wav`): `cat-meow` (ID `81626`) by **freesound_community** on Pixabay
+- Meow 2 (`sounds/meow2.wav`): [Cat Meow 1 FX](https://pixabay.com/sound-effects/cat-meow-1-fx-306178/) by **SOUND_GARAGE**
+- Meow 3 (`sounds/meow3.wav`): [Cat Meow 8 FX](https://pixabay.com/sound-effects/cat-meow-8-fx-306184/) by **SOUND_GARAGE**
+
+(`sounds/spin.wav` and `sounds/huh.wav` are synthesized procedurally by `make_sounds.py`.)

@@ -13,6 +13,8 @@ dist/
 # Runtime user state and logs
 settings.json
 cat.log
+*.old
+update.exe
 
 # Local backups and contact/preview sheets
 previous/
