@@ -1,0 +1,908 @@
+"""The cat's behaviour, moods and physics. No Windows or drawing code in here.
+
+Coordinates are screen pixels; (x, y) is the point between the cat's paws.
+`world` supplies: floor_at(x, y), x_range(), top_at(x, y), platforms(),
+cursor(), idle_seconds(), tree() -> (x of the cat tree's left trunk, floor y) or None.
+Platforms with a negative id are the shelves of the cat tree.
+"""
+import math
+import random
+
+from walk_rig import CYCLE as WALK_CYCLE, FRAMES as WALK_FRAMES
+
+GRAVITY = 1900.0
+LEAP_GRAVITY = 1500.0   # long hunting leaps hang in the air a little
+WALK_SPEED = 55.0
+RUN_SPEED = 340.0
+RUN_STRIDE = 30.0       # distance per run frame
+TAP_GAP = 0.5           # taps closer than this belong together; then they are counted
+BAT_REACH = 106         # ball x minus cat x when the paw taps it
+# frame 1 of the art has mangled hind legs, so it is skipped
+STRETCH = [(0, .6), (2, .55), (3, 1.4), (2, .45), (4, .8)]
+RESTING = ("sit", "loaf", "sleep", "groom")
+
+
+class Brain:
+    def __init__(self, world, scale=1.0, rng=None):
+        self.world = world
+        self.s = scale
+        self.rng = rng or random.Random()
+        lo, hi = world.x_range()
+        self.x = lo + (hi - lo) * 0.7
+        self.y = world.floor_at(self.x, 0)
+        self.vx = self.vy = 0.0
+        self.facing = -1
+        self.platform = None          # id being stood on, None = taskbar
+        self.explore = True           # may jump onto windows
+        self.chase_always = False
+        self.energy = 0.8
+        self.state, self.t, self.data = "sit", 0.0, {}
+        self.pose = ("sit", 0)
+        self.sx = self.sy = 1.0
+        self.lift = 0.0               # little hops that don't leave the current state
+        self.particles = []
+        self.bubble, self.bubble_t = "", 0.0
+        self.yarn = None              # dict(x, y, vx, spin)
+        self.clicks = []
+        self.taps = 0                 # taps in the current quick run
+        self.zoom_left = 0
+        self.hunting = False          # double-tapped: after the pointer until caught
+        self.clock = 0.0
+        self.cursor_speed = 0.0
+        self.cursor_still = 0.0
+        self._last_cursor = world.cursor()
+        self._last_idle = 0.0
+        self.last_touch = 0.0         # when someone last paid attention
+        self.next = {"chase": 150.0, "love": 6.0, "startle": 15.0, "curious": 10.0,
+                     "stalk": 240.0}
+        self.teasing = 0.0            # how long the pointer has played near the cat
+        self._enter_sit(3.0)
+        self.say("mrrp!")
+
+    # ------------------------------------------------------------ helpers
+    def set_state(self, state, **data):
+        self.state, self.t, self.data = state, 0.0, data
+        self.sx = self.sy = 1.0
+        if state != "play":
+            self.yarn = None
+
+    def say(self, text, seconds=1.6):
+        self.bubble, self.bubble_t = text, seconds
+
+    def face(self, direction):
+        self.facing = 1 if direction >= 0 else -1
+
+    def clamp_x(self, x):
+        lo, hi = self.world.x_range()
+        return max(lo + 55 * self.s, min(hi - 55 * self.s, x))
+
+    def emit(self, kind, dx, dy, life):
+        self.particles.append(dict(kind=kind, x=dx, y=dy, age=0.0, life=life,
+                                   phase=self.rng.uniform(0, 6.3)))
+
+    def hearts(self, count):
+        for _ in range(count):
+            self.emit("heart", self.rng.uniform(-35, 35), self.rng.uniform(110, 135), 1.4)
+
+    def current_platform(self):
+        for p in self.world.platforms():
+            ident, x1, x2, y = p
+            if ident == self.platform and x1 - 10 <= self.x <= x2 + 10:
+                return p
+        return None
+
+    def on_tree(self):
+        return self.platform is not None and self.platform < 0
+
+    def shelves(self):
+        return [p for p in self.world.platforms() if p[0] < 0]
+
+    def _pointer_close(self):
+        """Pointer low down and near, where a cat would take it for prey."""
+        cx, cy = self.world.cursor()
+        return abs(cx - self.x) < 350 * self.s and -40 * self.s < self.y - cy < 260 * self.s
+
+    def _busy(self):
+        return self.state in ("air", "drag", "crouch")
+
+    # ------------------------------------------------------- things to do
+    def _enter_sit(self, seconds=None):
+        self.set_state("sit", dur=seconds or self.rng.uniform(3, 8),
+                       blink=self.rng.uniform(1, 3), love=None, yawn=0.0)
+
+    def walk_to(self, x, run=False, then=None):
+        x = self.clamp_x(x)
+        if self.platform is not None:
+            p = self.current_platform()
+            if p:
+                x = max(p[1] + 30 * self.s, min(p[2] - 30 * self.s, x))
+        self.face(x - self.x)
+        self.set_state("run" if run else "walk", target=x, then=then, dist=0.0)
+
+    def jump_to(self, tx, ty, then=None):
+        self.face(tx - self.x)
+        self.set_state("crouch", target=(self.clamp_x(tx), ty), then=then)
+
+    def _take_off(self, vx, vy, gravity, then, leap=False):
+        self.set_state("air", then=then, gravity=gravity, v0=max(-vy, 1.0), leap=leap)
+        self.vx, self.vy = vx, vy
+        self.platform = None
+        self.y -= 1
+
+    def _launch(self, tx, ty, then):
+        g = GRAVITY * self.s
+        rise = max(self.y - ty, 0) + 55 * self.s
+        vy = -math.sqrt(2 * g * rise)
+        flight = -vy / g + math.sqrt(max(2 * (ty - (self.y - rise)) / g, 0))
+        self._take_off((tx - self.x) / flight, vy, g, then)
+
+    def pounce(self, then="chase"):
+        """A long, high leap at the cursor, straight out of whatever it was doing."""
+        s = self.s
+        cx, cy = self.world.cursor()
+        g = LEAP_GRAVITY * s
+        ceiling = self.world.top_at(self.x, self.y) + 150 * s
+        rise = max(90 * s, min(self.y - (cy + 60 * s), self.y - ceiling))
+        vy = -math.sqrt(2 * g * rise)
+        dx = cx - self.x
+        if abs(dx) > 20 * s:
+            self.face(dx)
+        speed = abs(dx) / (-vy / g)                 # be at the cursor at the top
+        speed = max(220 * s, min(1100 * s, speed))
+        self._take_off(self.facing * speed, vy, g, then, leap=True)
+
+    def fall(self, vx=0.0, vy=0.0, then=None):
+        self.platform = None
+        self.vx, self.vy = vx, vy
+        self.set_state("air", then=then, gravity=GRAVITY * self.s, v0=None, leap=False)
+
+    def get_down(self, then=None):
+        """Hop from a window or the cat tree to the floor."""
+        tree = self.world.tree()
+        if self.on_tree() and tree:
+            tx = tree[0] - self.rng.uniform(90, 220) * self.s
+        else:
+            tx = self.x + self.rng.choice([-1, 1]) * self.rng.uniform(100, 260) * self.s
+        tx = self.clamp_x(tx)
+        self.jump_to(tx, self.world.floor_at(tx, self.y), then=then)
+
+    def stretch(self):
+        self.set_state("stretch")
+
+    def sleep(self):
+        if self.platform is not None and not self.on_tree():   # nap on the taskbar
+            self.get_down(then="sleep")
+        else:
+            self.set_state("sleep", dur=self.rng.uniform(30, 90), z=1.0)
+
+    def loaf(self):
+        self.set_state("loaf", dur=self.rng.uniform(8, 20), purr=2.0)
+
+    def groom(self):
+        if self._busy():
+            return
+        self.say("*lick lick*", 1.4)
+        self.set_state("groom", dur=self.rng.uniform(3.5, 6))
+
+    def wake(self):
+        self.say("*yawn*")
+        self.stretch()
+
+    def play(self):
+        if self._busy():
+            return
+        if self.on_tree():
+            self.get_down(then="play")
+            return
+        self.set_state("play", hits=self.rng.randint(5, 8), phase="watch", p=0.0,
+                       wait=self.rng.uniform(0.8, 1.4), dist=0.0)
+        side = self.facing
+        if self.clamp_x(self.x + side * 220 * self.s) != self.x + side * 220 * self.s:
+            side = -side
+        self.face(side)
+        self.yarn = dict(x=self.x + side * 160 * self.s, y=self.y, vx=0.0, spin=0.0)
+
+    def chase(self, seconds=None):
+        if self._busy():
+            return
+        self.say("!", 0.9)
+        self.leaps = 2                # then it loses interest (unless always chasing)
+        self.set_state("chase", until=self.clock + (seconds or self.rng.uniform(4, 6)),
+                       dist=0.0, cool=0.25, running=True)
+
+    def hunt(self):
+        """Go after the pointer until it is caught or passes through the cat."""
+        self.chase(30)
+        if self.state != "chase":
+            return
+        self.hunting, self._armed, self._hunt_start = True, False, self.clock
+        self._rel = self._pointer_offset()
+
+    def _pointer_offset(self):
+        cx, cy = self.world.cursor()
+        return cx - self.x, cy - self.y
+
+    def _on_body(self, dx, dy):
+        return abs(dx) < 70 * self.s and -130 * self.s < dy < 10 * self.s
+
+    def _check_catch(self):
+        if self.state not in ("chase", "air", "land", "crouch") \
+                or self.clock - self._hunt_start > 30:
+            self.hunting = False             # something else took over, or gave up
+            return
+        before, now = self._rel, self._pointer_offset()
+        self._rel = now
+        if not self._armed:                  # the double tap itself is on the cat
+            if not self._on_body(*now):
+                self._armed = True
+            elif self.clock - self._hunt_start > 1.5:
+                self.caught()
+            return
+        # test the whole path since last tick, so a quick swipe through counts
+        for i in range(9):
+            k = i / 8
+            if self._on_body(before[0] + (now[0] - before[0]) * k,
+                             before[1] + (now[1] - before[1]) * k):
+                self.caught()
+                return
+
+    def caught(self):
+        self.hunting = False
+        if self.state in ("air", "land", "crouch"):
+            self.data["then"] = "caught"     # finish the jump, then settle
+        else:
+            self._calm()
+
+    def _calm(self):
+        self.next["chase"] = max(self.next["chase"], self.clock + 240)
+        self.next["stalk"] = max(self.next["stalk"], self.clock + 300)
+        self.say("purr~ got it!", 1.8)
+        self.hearts(2)
+        self._enter_sit(7)
+
+    def stalk(self):
+        if self._busy():
+            return
+        cx, _ = self.world.cursor()
+        self.face(cx - self.x)
+        self.set_state("stalk")
+
+    def zoomies(self):
+        if self._busy():
+            return
+        if self.platform is not None:
+            self.get_down(then="zoomies")     # start once on the floor
+            return
+        self.say("!!", 1.0)
+        self.zoom_left = self.rng.randint(3, 5)
+        self._zoom_leg()
+
+    def _zoom_leg(self):
+        lo, hi = self.world.x_range()
+        far = hi if self.x < (lo + hi) / 2 else lo
+        self.walk_to(self.x + (far - self.x) * self.rng.uniform(.4, .8), run=True, then="zoom")
+
+    def come_here(self, run=True):
+        cx, _ = self.world.cursor()
+        if self.platform is not None:
+            self.get_down(then="come")
+        else:
+            self.walk_to(cx, run=run, then="meow")
+
+    def climb(self):
+        """Jump up to a shelf of the cat tree."""
+        if self._busy():
+            return
+        shelves = [p for p in self.shelves() if p[0] != self.platform]
+        if not shelves:                      # the tree only appears once we're near
+            tree = self.world.tree()
+            if tree is None:
+                return
+            near = self.clamp_x(tree[0] - 150 * self.s)
+            if self.platform is not None:
+                self.get_down(then="climb")
+            elif abs(self.x - near) > 5:
+                self.walk_to(near, run=abs(self.x - near) > 600 * self.s, then="climb")
+            else:
+                self._enter_sit()
+            return
+        ident, x1, x2, y = self.rng.choice(shelves)
+        target = (x1 + x2) / 2
+        if self.platform is not None and not self.on_tree():
+            self.get_down(then="climb")
+        elif self.platform is None and abs(target - self.x) > 330 * self.s:
+            side = -1 if self.x < target else 1
+            self.walk_to(target + side * 220 * self.s, run=True, then="climb")
+        else:
+            self.jump_to(target, y, then="perched")
+
+    # ------------------------------------------------------ user actions
+    def pet(self):
+        if self.state == "drag":
+            return
+        if self.hunting:                      # a click on it counts as caught
+            self.last_touch = self.clock
+            self.clicks = []
+            self.caught()
+            return
+        if self.state == "air":
+            return
+        self.last_touch = self.clock
+        quick = bool(self.clicks) and self.clock - self.clicks[-1] < TAP_GAP
+        self.taps = self.taps + 1 if quick else 1
+        self.clicks = [c for c in self.clicks if self.clock - c < 2.5] + [self.clock]
+        if len(self.clicks) >= 6:
+            self.clicks = []
+            self.taps = 0
+            self.say("hmph!")
+            self.emit("anger", 40, 125, 1.5)
+            if self.platform is not None:
+                self.get_down()
+            else:
+                away = -1 if self.x > sum(self.world.x_range()) / 2 else 1
+                self.walk_to(self.x + away * 400 * self.s, run=True)
+            return
+        if self.state == "sleep":
+            self.say("mrrp...?")
+        else:
+            self.say(self.rng.choice(["meow!", "purr~", "mew", "prrrr", "nya!"]))
+        if self.taps >= 3:
+            self.say("prrrrrr~")
+            self.emit("note", -45, 110, 1.6)
+        self.hearts(3)
+        self.set_state("happy")
+
+    def pick_up(self):
+        self.last_touch = self.clock
+        self.platform = None
+        self.hunting = False
+        self.taps = 0
+        self.say("mew!?", 1.0)
+        self.set_state("drag", trail=[])
+
+    def drop(self):
+        if self.state != "drag":
+            return
+        trail = self.data["trail"]
+        vx = vy = 0.0
+        if len(trail) > 1:
+            (t0, x0, y0), (t1, x1, y1) = trail[0], trail[-1]
+            if t1 > t0:
+                vx = max(-1200, min(1200, (x1 - x0) / (t1 - t0)))
+                vy = max(-1200, min(600, (y1 - y0) / (t1 - t0)))
+        self.fall(vx, vy)
+
+    # ------------------------------------------------------------ update
+    def update(self, dt):
+        self.clock += dt
+        self.t += dt
+        self.bubble_t = max(0.0, self.bubble_t - dt)
+        for p in self.particles:
+            p["age"] += dt
+        self.particles = [p for p in self.particles if p["age"] < p["life"]]
+
+        cx, cy = self.world.cursor()
+        speed = math.hypot(cx - self._last_cursor[0], cy - self._last_cursor[1]) / max(dt, 1e-3)
+        self._last_cursor = (cx, cy)
+        self.cursor_speed += (speed - self.cursor_speed) * min(1.0, dt * 3)
+        self.cursor_still = self.cursor_still + dt if speed < 5 else 0.0
+        playful = 200 < self.cursor_speed < 1600 and self._pointer_close()
+        self.teasing = self.teasing + dt if playful else max(0.0, self.teasing - dt)
+
+        if self.state not in ("air", "drag"):
+            self._stay_grounded()
+        self.sx = self.sy = 1.0        # squash/stretch is set afresh every tick
+        self.lift = 0.0
+        self._react(speed)
+        getattr(self, "_do_" + self.state)(dt)
+        # exactly two taps, and no third one followed: go hunting
+        if self.taps == 2 and self.clock - self.clicks[-1] >= TAP_GAP:
+            self.taps = 0
+            self.hunt()
+        if self.hunting:
+            self._check_catch()
+
+        tired = {"run": .012, "chase": .015, "play": .008, "walk": .003}
+        if self.state == "sleep":
+            self.energy = min(1.0, self.energy + dt * .015)
+        else:
+            self.energy = max(0.0, self.energy - dt * tired.get(self.state, .0015))
+
+        if self.chase_always and self.state in ("sit", "loaf", "walk") and self.t > 0.5:
+            if abs(cx - self.x) > 90 * self.s or self.cursor_speed > 300:
+                if self.platform is not None:
+                    self.get_down(then="chase")
+                else:
+                    self.chase()
+
+    def _react(self, speed):
+        """Moods set off by what the person is doing."""
+        idle = self.world.idle_seconds()
+        returned = self._last_idle > 120 and idle < 2
+        self._last_idle = idle
+        if self.state not in RESTING and self.state != "walk":
+            return
+        cx, cy = self.world.cursor()
+        near = math.hypot(cx - self.x, cy - (self.y - 80 * self.s))
+
+        if returned:                                     # welcome back!
+            self.last_touch = self.clock
+            self.say("mrrow!", 2.0)
+            self.hearts(2)
+            self.come_here(run=False)
+        elif speed > 2500 and near < 140 * self.s and self.clock > self.next["startle"] \
+                and self.state != "walk":
+            self.next["startle"] = self.clock + 30
+            self.say("!!", 1.0)
+            away = -1 if cx > self.x else 1
+            self.face(-away)
+            self._take_off(away * 190 * self.s, -640 * self.s, GRAVITY * self.s, "startled")
+        elif self.clock - self.last_touch > 900 and idle < 30 and self.state != "sleep":
+            self.last_touch = self.clock                 # "hey, look at me"
+            self.say("meow?", 2.5)
+            self.emit("?", 45, 125, 2.0)
+            self.come_here(run=False)
+
+    def _stay_grounded(self):
+        if self.platform is not None:
+            p = self.current_platform()
+            if p is None or abs(p[3] - self.y) > 80:
+                self.say("!", 0.8)
+                self.fall()
+            else:
+                self.y = p[3]                  # ride along with the window
+        else:
+            floor = self.world.floor_at(self.x, self.y)
+            if floor - self.y > 12:
+                self.fall()
+            else:
+                self.y = floor
+
+    def _decide(self):
+        rng, s = self.rng, self.s
+        idle = self.world.idle_seconds()
+        sleepy = 0.2 + max(0.0, 0.6 - self.energy) * 6 + (5.0 if idle > 120 else 0)
+        if self.on_tree():
+            options = {"sit": 2.0, "loaf": 2.5, "sleep": sleepy + 0.8, "groom": 1.2,
+                       "down": 1.3, "climb": 0.7}
+        else:
+            reachable = []
+            if self.explore:
+                for ident, x1, x2, y in self.world.platforms():
+                    if ident == self.platform or ident < 0 or x2 - x1 < 140 * s:
+                        continue
+                    if not 40 * s < self.y - y < 650 * s:
+                        continue
+                    tx = max(x1 + 50 * s,
+                             min(x2 - 50 * s, self.x + rng.uniform(-250, 250) * s))
+                    if abs(tx - self.x) < 600 * s:
+                        reachable.append((tx, y))
+            cx, cy = self.world.cursor()
+            moving = self.teasing > 1.2 and self.clock > self.next["chase"]
+            prey = (self.platform is None and self.clock > self.next["stalk"]
+                    and self._pointer_close() and abs(cx - self.x) > 130 * s
+                    and self.cursor_speed > 40)
+            options = {
+                "walk": 4.0,
+                "run": 0.8 * self.energy,
+                "sit": 2.0,
+                "loaf": 1.0,
+                "groom": 1.0,
+                "stretch": 0.6,
+                "sleep": sleepy,
+                "play": 0.9 * self.energy,
+                "zoomies": 0.25 if self.energy > 0.6 else 0,
+                "up": 1.0 if reachable else 0,
+                "down": 1.0 if self.platform is not None else 0,
+                "chase": 1.0 if moving else 0,
+                "stalk": 0.5 if prey else 0,
+                "climb": 0.8 if self.world.tree() else 0,
+            }
+        choice = rng.choices(list(options), list(options.values()))[0]
+        if choice in ("walk", "run"):
+            distance = rng.uniform(120, 500) * s * rng.choice([-1, 1])
+            if choice == "run":
+                distance *= 1.8
+            if abs(self.clamp_x(self.x + distance) - self.x) < 80 * s:
+                distance = -distance
+            self.walk_to(self.x + distance, run=choice == "run")
+        elif choice == "sit":
+            self._enter_sit()
+        elif choice == "up":
+            self.jump_to(*rng.choice(reachable))
+        elif choice == "down":
+            self.get_down()
+        elif choice == "chase":
+            self.next["chase"] = self.clock + rng.uniform(240, 480)
+            self.chase()
+        elif choice == "stalk":
+            self.next["stalk"] = self.clock + rng.uniform(300, 600)
+            self.stalk()
+        else:
+            getattr(self, choice)()
+
+    # ------------------------------------------------------------ states
+    def _do_sit(self, dt):
+        """Waiting around: front on, breathing, blinking, with small moods."""
+        d = self.data
+        self.sy = 1 + 0.012 * math.sin(self.clock * 2.6)
+        cx, cy = self.world.cursor()
+        near = math.hypot(cx - self.x, cy - (self.y - 80 * self.s))
+
+        d["blink"] -= dt
+        if d["blink"] < -0.18:
+            d["blink"] = self.rng.uniform(2, 5)
+            if self.energy < 0.45 and self.rng.random() < 0.35:
+                d["yawn"] = 1.4
+                self.say("*yawn*", 1.4)
+        frame = 0 if d["blink"] >= 0 else 1 if d["blink"] > -.05 else 2 if d["blink"] > -.13 else 3
+
+        # a slow blink is how a cat says it loves you
+        if d["love"] is None and near < 170 * self.s and self.cursor_still > 1.5 \
+                and self.clock > self.next["love"]:
+            self.next["love"] = self.clock + 25
+            d["love"] = 0.0
+            self.hearts(1)
+        if d["love"] is not None:
+            d["love"] += dt
+            frame = 1 if d["love"] < 0.35 else 2 if d["love"] < 1.3 else 3
+            if d["love"] > 1.7:
+                d["love"] = None
+        elif d["yawn"] > 0:
+            d["yawn"] -= dt
+            frame = 2
+            self.sy = 1 + 0.05 * math.sin(math.pi * min(1.0, d["yawn"] / 1.4))
+        elif 170 * self.s < near < 380 * self.s and self.cursor_speed > 400 \
+                and self.clock > self.next["curious"]:
+            self.next["curious"] = self.clock + 18
+            self.emit("?", 40, 125, 1.4)
+        self.pose = ("sit", frame)
+        if self.t > d["dur"]:
+            self._decide()
+
+    def _do_loaf(self, dt):
+        d = self.data
+        self.pose = ("sleep", 0)
+        self.sy = 1 + 0.02 * math.sin(self.clock * 2.2)
+        d["purr"] -= dt
+        if d["purr"] <= 0:
+            d["purr"] = self.rng.uniform(4, 8)
+            self.say("prrr", 1.1)
+        if self.t > d["dur"]:
+            self._enter_sit(2)
+
+    def _do_groom(self, dt):
+        self.pose = ("play", 1 if int(self.t / 0.32) % 2 else 2)
+        self.sy = 1 - 0.025 * abs(math.sin(self.t * math.pi / 0.32))
+        if self.t > self.data["dur"]:
+            self._enter_sit()
+
+    def _step(self, target, speed, dt):
+        """Move horizontally; returns True on arrival."""
+        step = speed * self.s * dt
+        left = target - self.x
+        if abs(left) <= step:
+            self.x = target
+            return True
+        self.x += math.copysign(step, left)
+        self.data["dist"] += step
+        return False
+
+    def _gait(self, anim):
+        dist = self.data["dist"] / self.s
+        if anim == "walk":
+            return "walk", int(dist / WALK_CYCLE * WALK_FRAMES) % WALK_FRAMES
+        return "run", int(dist / RUN_STRIDE) % 6
+
+    def _do_walk(self, dt, speed=WALK_SPEED, anim="walk"):
+        self.pose = self._gait(anim)
+        if not self._step(self.data["target"], speed, dt):
+            return
+        then = self.data.get("then")
+        if then == "climb":
+            self.climb()
+        elif then == "zoom":
+            self.zoom_left -= 1
+            if self.zoom_left > 0:
+                self._zoom_leg()
+                if self.rng.random() < 0.5:          # bounce into the next dash
+                    self._take_off(self.facing * 380 * self.s, -620 * self.s,
+                                   LEAP_GRAVITY * self.s, "zoom", leap=True)
+            else:
+                self.say("*pant*")
+                self._enter_sit(4)
+        elif then == "meow":
+            self.say("meow!")
+            self._enter_sit(5)
+        else:
+            self._enter_sit(self.rng.uniform(1.5, 4))
+
+    def _do_run(self, dt):
+        self._do_walk(dt, RUN_SPEED, "run")
+
+    def _do_crouch(self, dt):
+        self.pose = ("jump", 0)
+        self.sx = 1 + 0.025 * math.sin(self.t * 38)          # butt wiggle
+        self.sy = 1 - 0.06 * min(1.0, self.t / 0.3)
+        if self.t > 0.45:
+            tx, ty = self.data["target"]
+            self._launch(tx, ty, self.data["then"])
+
+    def _do_stalk(self, dt):
+        cx, _ = self.world.cursor()
+        self.face(cx - self.x)
+        self.pose = ("jump", 0)
+        self.sy = 0.94
+        self.sx = 1 + (0.035 * math.sin(self.t * 30) if self.t > 0.7 else 0)
+        if self.t > 1.5:
+            self.pounce(then="pounced")
+
+    def _air_pose(self):
+        d = self.data
+        if d["v0"] is None:                           # a fall or a throw
+            return ("jump", 4 if self.vy > 150 * self.s else 2)
+        if d["leap"] and self.t < 0.07:
+            return ("run", 0)                         # hind legs bunch and push
+        r = self.vy / d["v0"]
+        if r < -0.7:
+            return ("jump", 1)
+        if r < -0.3:
+            return ("jump", 2)
+        if r < 0.25:
+            return ("run", 2)                         # fully stretched over the top
+        return ("jump", 3 if r < 0.65 else 4)
+
+    def _do_air(self, dt):
+        old_y = self.y
+        g = self.data["gravity"]
+        self.vy = min(self.vy + g * dt, 1800 * self.s)
+        self.y += self.vy * dt
+        nx = self.x + self.vx * dt
+        if nx != self.clamp_x(nx):
+            self.vx = -self.vx * 0.4
+        self.x = self.clamp_x(nx)
+        if abs(self.vx) > 40 and self.data["then"] != "startled":
+            self.face(self.vx)
+
+        top = self.world.top_at(self.x, self.y) + 150 * self.s
+        if self.y < top and self.vy < 0:
+            self.y, self.vy = top, 0.0
+        self.pose = self._air_pose()
+
+        if self.vy <= 0:
+            return
+        floor = self.world.floor_at(self.x, old_y)
+        landing = None
+        for ident, x1, x2, y in self.world.platforms():
+            if not (x1 <= self.x <= x2 and old_y <= y <= self.y and y < floor):
+                continue
+            if ident >= 0 and not self.explore:
+                continue
+            if landing is None or y < landing[1]:
+                landing = (ident, y)
+        if landing:
+            self.platform, self.y = landing
+        elif self.y >= floor:
+            self.platform, self.y = None, floor
+        else:
+            return
+        then = self.data.get("then")
+        run_on = self.vx
+        self.vx = self.vy = 0.0
+        resume = then in ("chase", "zoom")
+        self.set_state("land", then=then, slide=run_on if resume else 0.0)
+        self.pose = ("jump", 4)
+
+    def _do_land(self, dt):
+        then = self.data.get("then")
+        if then in ("chase", "zoom"):                 # hit the ground running
+            if self.platform is None:
+                self.x = self.clamp_x(self.x + self.data["slide"] * 0.6 * dt)
+            self.pose = ("jump", 4) if self.t < 0.07 else ("run", 0)
+            self.sy = 0.95
+            if self.t > 0.14:
+                if then == "chase":
+                    self.chase_resume()
+                else:
+                    self._zoom_leg()
+            return
+        squash = max(0.0, 1 - self.t / 0.2)
+        self.sy, self.sx = 1 - 0.11 * squash, 1 + 0.07 * squash
+        self.pose = ("jump", 4 if self.t < 0.17 else 5)
+        if self.t <= 0.34:
+            return
+        if then == "caught":
+            self._calm()
+        elif then == "perched":
+            if self.on_tree():
+                self.rng.choice([self.loaf, self.loaf, self.sleep, self._enter_sit])()
+            else:
+                self._enter_sit()
+        elif then == "startled":
+            self.hunt()                      # fright over: now it wants whatever that was
+        elif then == "pounced":                      # one go, then act unbothered
+            self.rng.choice([self.groom, self._enter_sit])()
+        elif then == "come":
+            self.come_here()
+        elif then in ("sleep", "climb", "play", "zoomies", "chase"):
+            getattr(self, then)()
+        else:
+            self._enter_sit(self.rng.uniform(1, 3))
+
+    def chase_resume(self):
+        until = max(getattr(self, "_chase_until", 0), self.clock + 1.0)
+        self.set_state("chase", until=until, dist=0.0, cool=0.35, running=True)
+
+    def _do_chase(self, dt):
+        """Sprint and leap only: the hunt never slows to a walk."""
+        d, s = self.data, self.s
+        cx, cy = self.world.cursor()
+        dx, up = cx - self.x, self.y - cy
+        self._chase_until = d["until"]
+        d["cool"] -= dt
+        calm = self.chase_always and self.cursor_still > 3 and abs(dx) < 90 * s
+        if calm or (self.clock > d["until"] and not self.chase_always):
+            self.say("mew~")
+            self._enter_sit(3)
+            return
+        high = up > 90 * s
+        may_leap = self.hunting or self.chase_always or self.leaps > 0
+        if may_leap and d["cool"] <= 0 and ((high and abs(dx) < 700 * s)
+                                            or 130 * s < abs(dx) < 480 * s):
+            self.leaps -= 1
+            self.pounce()
+            return
+        # keep running until really close; start again only once it moves away
+        d["running"] = abs(dx) > (60 if d["running"] else 140) * s
+        if d["running"] and self.clamp_x(cx) != self.x:
+            self.face(dx)
+            before = self.x
+            self._step(self.clamp_x(cx), RUN_SPEED * (1.25 if abs(dx) > 600 * s else 1.0), dt)
+            if self.platform is not None and self.current_platform() is None:
+                self.x = before
+                self.fall(self.facing * 300 * s, -300 * s, then="chase")
+                return
+            self.pose = self._gait("run")
+        elif not high:                                     # got it: swat
+            self.face(dx)
+            self.pose = ("play", (1, 2, 3)[int(self.t / 0.13) % 3])
+        else:                                              # gather for another leap
+            self.pose = ("jump", 0)
+            self.sx = 1 + 0.03 * math.sin(self.t * 32)
+
+    def _do_stretch(self, dt):
+        total = 0.0
+        for frame, seconds in STRETCH:
+            total += seconds
+            if self.t < total:
+                self.pose = ("stretch", frame)
+                if frame == 3:
+                    self.sx = 1 + 0.025 * math.sin(self.t * 5)
+                return
+        self._enter_sit()
+
+    def _do_sleep(self, dt):
+        d = self.data
+        if self.t < 0.8:                      # settle down first
+            self.pose = ("jump", 0)
+            self.sy = 1 - 0.08 * self.t / 0.8
+            return
+        self.pose = ("sleep", (0, 1, 2, 1)[int(self.t / 1.4) % 4])
+        self.sy = 1 + 0.022 * math.sin(self.t * 1.9)
+        d["z"] -= dt
+        if d["z"] <= 0:
+            d["z"] = 1.15
+            self.emit("z", self.facing * 45, 85, 2.6)
+        if self.t > d["dur"] and self.world.idle_seconds() < 120:
+            self.wake()
+
+    def _do_happy(self, dt):
+        bounce = math.sin(self.t * 11) * max(0.0, 1 - self.t / 0.9)
+        self.sy, self.sx = 1 + 0.07 * bounce, 1 - 0.045 * bounce
+        self.pose = ("sit", 2 if self.t < 1.3 else 0)
+        if self.t > 1.9:
+            self._enter_sit()
+
+    def _do_drag(self, dt):
+        cx, cy = self.world.cursor()
+        old = self.x
+        self.x, self.y = cx, cy + 95 * self.s
+        if abs(self.x - old) > 2:
+            self.face(self.x - old)
+        trail = self.data["trail"]
+        trail.append((self.clock, self.x, self.y))
+        del trail[:-6]
+        self.pose = ("jump", 1)
+        self.sy = 1 + 0.05 + 0.025 * math.sin(self.clock * 9)
+
+    def _phase(self, name, **extra):
+        self.data.update(phase=name, p=0.0, hit=False, **extra)
+
+    def _kick(self, low, high):
+        self.yarn["vx"] = self.facing * self.rng.uniform(low, high) * self.s
+        self.data["hits"] -= 1
+        self.data["hit"] = True
+
+    def _after_touch(self):
+        """What a cat does next with a toy: it varies."""
+        if self.data["hits"] <= 0:
+            self.say("purr~")
+            self.rng.choice([self.groom, self.loaf, self._enter_sit])()
+        else:
+            self._phase("watch", wait=self.rng.uniform(0.3, 1.3))
+
+    def _do_play(self, dt):
+        d, s, ball = self.data, self.s, self.yarn
+        ball["x"] += ball["vx"] * dt
+        ball["spin"] += ball["vx"] * dt / (16 * s)
+        ball["vx"] *= max(0.0, 1 - 2.2 * dt)
+        if ball["x"] != self.clamp_x(ball["x"]):
+            ball["x"], ball["vx"] = self.clamp_x(ball["x"]), -ball["vx"]
+        if self.platform is not None:
+            p = self.current_platform()
+            if p and not p[1] + 20 <= ball["x"] <= p[2] - 20:
+                ball["x"] = max(p[1] + 20, min(p[2] - 20, ball["x"]))
+                ball["vx"] = -ball["vx"]
+        ball["y"] = self.y
+
+        gap = ball["x"] - self.x
+        reach = BAT_REACH * s
+        d["p"] += dt
+        phase = d["phase"]
+
+        if phase == "watch":                  # crouch, eyes on it, wiggle
+            self.face(gap)
+            self.pose = ("pounce", 0)
+            if d["p"] > d["wait"] * 0.6:
+                self.sx = 1 + 0.03 * math.sin(d["p"] * 34)
+            if d["p"] > d["wait"] and abs(ball["vx"]) < 90 * s:
+                if abs(gap) > 330 * s:
+                    self._phase("approach")
+                else:
+                    move = self.rng.choices(["approach", "pounce", "rear"], [5, 3, 1])[0]
+                    if move == "pounce" and abs(gap) < 110 * s:
+                        move = "approach"
+                    self._phase(move, start=self.x,
+                                end=self.clamp_x(ball["x"] - math.copysign(reach, gap)))
+
+        elif phase == "approach":             # trot up to where the paw can reach
+            self.face(gap)
+            target = self.clamp_x(ball["x"] - math.copysign(reach, gap))
+            fast = abs(gap) > 260 * s
+            arrived = self._step(target, RUN_SPEED * .7 if fast else WALK_SPEED * 1.6, dt)
+            self.pose = self._gait("run" if fast else "walk")
+            if arrived or d["p"] > 5:
+                self._phase("tap" if self.rng.random() < 0.7 else "dab")
+
+        elif phase == "tap":                  # reach out and poke it
+            self.pose = ("pounce", 4) if d["p"] < 0.2 or d["p"] > 0.6 else ("bat", 0)
+            if d["p"] > 0.28 and not d["hit"]:
+                self._kick(150, 330)
+            if d["p"] > 0.8:
+                self._after_touch()
+
+        elif phase == "pounce":               # spring onto it
+            u = min(1.0, max(0.0, (d["p"] - 0.14) / 0.42))
+            self.x = d["start"] + (d["end"] - d["start"]) * u
+            self.lift = 80 * s * math.sin(math.pi * u)
+            self.pose = ("pounce", 1 if u == 0 else 2 if u < 0.6 else 3)
+            if u >= 1 and not d["hit"]:
+                self._kick(220, 420)
+            if d["p"] > 0.75:
+                self.pose = ("pounce", 4)
+            if d["p"] > 1.0:
+                self._after_touch()
+
+        elif phase == "rear":                 # up on the hind legs
+            self.face(gap)
+            self.pose = ("pounce", 0) if d["p"] < 0.15 or d["p"] > 0.8 else ("pounce", 1)
+            if d["p"] > 1.0:
+                self._phase("approach")
+
+        else:                                 # "dab": sit and bat it back and forth
+            self.face(gap)
+            self.pose = ("play", (0, 1, 2, 3, 2, 1)[int(d["p"] / 0.13) % 6])
+            if d["p"] > 0.4 and not d["hit"]:
+                self._kick(70, 140)
+            if d["p"] > 0.8:
+                self._after_touch()

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Runtime user state and logs
+settings.json
+cat.log
+
+# Local backups and contact/preview sheets
+previous/
+frames/_contact.png
+sprite_sheet.png
+sprite_sheet_previous.png
