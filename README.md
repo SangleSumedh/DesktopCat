@@ -2,7 +2,7 @@
 
 A cat that lives on your screen, animated from the strips in `art/`.
 
-**Start:** double-click `dist/DesktopCat.exe` (or `cat.pyw` if you have Python).
+**Start:** download `DesktopCat.exe` from [Releases](https://github.com/SangleSumedh/DesktopCat/releases/latest) and double-click it (or run `cat.pyw` if you have Python).
 **Quit:** `Ctrl+Alt+Q`, or right-click the cat and choose Quit.
 
 ## Playing with the cat
@@ -51,3 +51,14 @@ Windows, Python 3, `pip install pillow numpy`.
 - `test_cat.py`: checks that run without opening a window
 - `build.py`: packages everything into `dist/DesktopCat.exe`; the `.exe` keeps its
   settings in `%LOCALAPPDATA%\DesktopCat`
+
+## Releases
+
+Pre-built `DesktopCat.exe` binaries are distributed under [GitHub Releases](https://github.com/SangleSumedh/DesktopCat/releases) rather than committed to `dist/`.
+
+To build `dist/DesktopCat.exe` from source:
+
+```bash
+pip install pyinstaller pillow numpy
+python build.py
+```
