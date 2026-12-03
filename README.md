@@ -86,6 +86,9 @@ Windows, Python 3, `pip install pillow numpy`.
 
 Pre-built `DesktopCat.exe` binaries are distributed under [GitHub Releases](https://github.com/SangleSumedh/DesktopCat/releases) rather than committed to `dist/`.
 
+For the Microsoft Store, `python build_store.py` makes `dist/store/*.msix` (see
+`STORE_LISTING.md` and `PRIVACY.md`). That version leaves updating to the Store.
+
 To publish an update: raise `VERSION` in `version.py`, build, then create a release tagged
 `v<VERSION>` with `DesktopCat.exe` attached.
 

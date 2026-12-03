@@ -10,15 +10,19 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent
 
 
-def make_icon(path):
-    """The cat's face, cut from the front-facing sit."""
+def face():
+    """The cat's face, cut from the front-facing sit, as a square picture."""
     cat = Image.open(ROOT / "frames" / "sit_0.png")
     cat = cat.crop(cat.getbbox())
     side = round(cat.width * 1.04)
-    face = Image.new("RGBA", (side, side))
-    face.alpha_composite(cat.crop((0, 0, cat.width, min(side, cat.height))),
-                         ((side - cat.width) // 2, 0))
-    face.resize((256, 256), Image.LANCZOS).save(
+    square = Image.new("RGBA", (side, side))
+    square.alpha_composite(cat.crop((0, 0, cat.width, min(side, cat.height))),
+                           ((side - cat.width) // 2, 0))
+    return square
+
+
+def make_icon(path):
+    face().resize((256, 256), Image.LANCZOS).save(
         path, sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
 
 

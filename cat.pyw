@@ -142,6 +142,18 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 SIZES = {"Small": 0.65, "Medium": 0.85, "Large": 1.15}
 
 
+def in_store_package():
+    """True for the Microsoft Store build, which Windows runs as a packaged app."""
+    length = W.UINT(0)
+    # 15700 is APPMODEL_ERROR_NO_PACKAGE: an ordinary program
+    return kernel32.GetCurrentPackageFullName(C.byref(length), None) != 15700
+
+
+STORE = in_store_package()
+# the Store updates its own apps, so only the downloaded .exe updates itself
+SELF_UPDATING = FROZEN and not STORE
+
+
 class Layer:
     """One transparent window that shows a premultiplied BGRA array."""
 
@@ -320,7 +332,7 @@ class App:
         self.meowing_until, self.meows = 0.0, 0
         self.music = Music(ROOT / "sounds" / "music.mp3")
         self.next_update_check = time.monotonic() + 30
-        if FROZEN:
+        if SELF_UPDATING:
             updater.cleanup(sys.executable)
         self.tree_alpha = 0.0
         self.layout = json.loads((ROOT / "frames" / "tree.json").read_text())
@@ -479,7 +491,7 @@ class App:
         self.in_background("checked", updater.check, by_hand)
 
     def update_tick(self, now):
-        if FROZEN and self.settings["check_updates"] and now >= self.next_update_check:
+        if SELF_UPDATING and self.settings["check_updates"] and now >= self.next_update_check:
             self.next_update_check = now + 6 * 3600
             self.check_for_updates(False)
         if self.asking or self.news.empty():         # a message box is already open
@@ -635,16 +647,23 @@ class App:
         item("Climb on windows", lambda: flip("explore"), st["explore"])
         item("Hide during full-screen apps", lambda: flip("hide_fullscreen"), st["hide_fullscreen"])
         item("Ghost mode: clicks pass through\tCtrl+Alt+G", lambda: flip("ghost"), st["ghost"])
-        item("Start with Windows", self.toggle_startup, self.starts_with_windows())
+        if STORE:        # packaged apps are switched on or off in Windows' own settings
+            item("Start with Windows...", lambda: os.startfile("ms-settings:startupapps"))
+        else:
+            item("Start with Windows", self.toggle_startup, self.starts_with_windows())
         item("Sounds", lambda: flip("sound"), st["sound"])
         item("Background music", lambda: flip("music"), st["music"])
         item("Surprise me with easter eggs", lambda: flip("easter_eggs"), st["easter_eggs"])
-        item("Check for updates automatically", lambda: flip("check_updates"), st["check_updates"])
+        if not STORE:
+            item("Check for updates automatically", lambda: flip("check_updates"),
+                 st["check_updates"])
         line()
         for name in SIZES:
             item(f"Size: {name}", lambda n=name: resize(n), st["size"] == name)
         line()
-        if self.update_info:
+        if STORE:
+            pass
+        elif self.update_info:
             item(f"Update to version {self.update_info['version']}...", self.offer_update)
         else:
             item(f"Check for updates (version {VERSION})", lambda: self.check_for_updates(True))
