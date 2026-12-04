@@ -21,12 +21,13 @@ HEAD = 42 * RES            # every strip is scaled so the head is this wide
 # anim: file, frame count, head width as drawn in that file, horizontal anchor
 STRIPS = {
     "sit": ("catsprite2.png", 4, 400, "centre"),
-    "stretch": ("catsprite3.png", 5, 192, "hind"),
+    "stretch": ("cat_stretch_strip.png", 6, 133, "hind"),
     "play": ("cat_paw_play_sprite_strip.jpg", 6, 78, "hind"),
     "jump": ("catsprite5.png", 6, 176, "centre"),
     "sleep": ("cat_sleep_sprite_strip.jpg", 4, 106, "centre"),
     "run": ("cat_sprint_sprite_strip.jpg", 6, 47, "nose"),
 }
+STRIPS["scamper"] = ("cat_scamper_strip.png", 6, 97, "centre")    # after the mouse
 STRIPS["pounce"] = ("cat_pounce_strip.webp", 6, 86, "centre")
 STAND = ("catsprite1.png", 509)
 BAT_HEAD = 175                    # art/cat_bat.webp: one pose, with a ball to remove
@@ -168,10 +169,8 @@ BY_HEIGHT = {
     "surprise": ("cat_surprise.png", 1, (0,), 115),
     "back": ("cat_back.webp", 1, (0,), 140),          # spare: not used yet
     "huh": ("cat_huh_strip.png", 4, (0, 1, 2, 3), 134),
-    "tilt": ("cat_huh.webp", 1, (0,), 138),
     # frames 1 and 2 dangle the tail below the floor, so they are skipped
     "roll": ("cat_roll_strip.png", 6, (0, 3, 4, 5), 80),
-    "knead": ("cat_knead_strip.png", 4, (0, 1, 2, 3), 134),
 }
 
 

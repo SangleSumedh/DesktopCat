@@ -24,7 +24,7 @@ from pathlib import Path
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import updater
-from brain import Brain
+from brain import AWAY, Brain
 from music import Music
 from render import Renderer
 from version import VERSION
@@ -249,6 +249,12 @@ class World:
         GetLastInputInfo(C.byref(info))
         return ((GetTickCount() - info.time) & 0xFFFFFFFF) / 1000
 
+    def active_window(self):
+        return GetForegroundWindow()
+
+    def hour(self):
+        return time.localtime().tm_hour
+
     def platforms(self):
         if time.monotonic() >= self._next_scan:
             self._next_scan = time.monotonic() + 0.1
@@ -303,7 +309,7 @@ class App:
         self.settings = {"size": "Medium", "explore": True, "chase": False,
                          "hide_fullscreen": True, "ghost": False, "tree": True,
                          "easter_eggs": True, "check_updates": True, "sound": False,
-                         "music": False}
+                         "music": False, "night_mode": True, "break_reminder": True}
         try:
             self.settings.update(json.loads(SETTINGS.read_text()))
         except (OSError, ValueError):
@@ -353,6 +359,8 @@ class App:
         self.brain.explore = self.settings["explore"]
         self.brain.chase_always = self.settings["chase"]
         self.brain.easter_eggs = self.settings["easter_eggs"]
+        self.brain.night_mode = self.settings["night_mode"]
+        self.brain.break_reminder = self.settings["break_reminder"]
         style = GetWindowLong(self.cat.hwnd, -20)
         style = style | EX_TRANSPARENT if self.settings["ghost"] else style & ~EX_TRANSPARENT
         SetWindowLong(self.cat.hwnd, -20, style)
@@ -414,6 +422,8 @@ class App:
 
     def tick(self):
         now = time.monotonic()
+        if now - self.last >= AWAY:                   # the PC was asleep: that was a break
+            self.brain.active = 0.0
         dt = min(now - self.last, 0.08)
         self.last = now
         self.update_tick(now)
@@ -430,6 +440,7 @@ class App:
             self.yarn.hide()
             self.tree.hide()
             self.item.hide()
+            self.brain.watch_activity(dt)             # still working, cat or no cat
             self.play_sounds(False)
             self.music.set(False)
             return
@@ -446,9 +457,9 @@ class App:
         steady = (not self.press and self.tree_alpha in (0.0, 1.0)
                   and not (brain.item and brain.item["falling"]))
         if steady and brain.state in ("sit", "sleep", "stretch", "loaf", "groom",
-                                      "huh", "roll", "knead"):
+                                      "huh", "roll"):
             interval = 45                              # idle cheaply
-        elif steady and brain.state == "walk":
+        elif steady and brain.state in ("walk", "peek"):
             interval = 30                              # slow enough to need fewer redraws
         else:
             interval = 15
@@ -466,7 +477,7 @@ class App:
                            round(brain.yarn["y"] - radius - side / 2))
         else:
             self.yarn.hide()
-        thing = brain.item
+        thing = brain.prey or brain.item
         if thing:
             picture = self.renderer.item(thing["kind"], thing["facing"])
             h, w = picture.shape[:2]
@@ -636,9 +647,11 @@ class App:
             item("Go to sleep", brain.sleep)
         tricks = CreatePopupMenu()
         for label, action in (("Spin!", brain.spin), ("Huh?", brain.huh),
-                              ("Belly rub", brain.roll), ("Make biscuits", brain.knead),
-                              ("Bring me a present", brain.gift),
-                              ("Knock the mug over", brain.knock_mug)):
+                              ("Belly rub", brain.roll), ("Bring me a present", brain.gift),
+                              ("Knock the mug over", brain.knock_mug),
+                              ("Peekaboo", brain.peek),
+                              ("Sit on my window", brain.visit),
+                              ("Chase a mouse", brain.mouse_hunt)):
             item(label, action, into=tricks)
         AppendMenu(menu, 0x10, tricks, "Tricks")      # destroyed along with the menu
         line()
@@ -654,6 +667,8 @@ class App:
         item("Sounds", lambda: flip("sound"), st["sound"])
         item("Background music", lambda: flip("music"), st["music"])
         item("Surprise me with easter eggs", lambda: flip("easter_eggs"), st["easter_eggs"])
+        item("Sleepy at night", lambda: flip("night_mode"), st["night_mode"])
+        item("Remind me to take breaks", lambda: flip("break_reminder"), st["break_reminder"])
         if not STORE:
             item("Check for updates automatically", lambda: flip("check_updates"),
                  st["check_updates"])

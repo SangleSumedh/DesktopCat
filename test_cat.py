@@ -14,6 +14,7 @@ class FakeWorld:
         self.mouse, self.idle = (900, 500), 0.0
         self.windows = [(111, 500, 1100, 700)]
         self.has_tree = True
+        self.active, self.time_of_day = None, 12
         self.shelves = [(-1, 1730, 1800, 780), (-2, 1815, 1885, 865)]
 
     def floor_at(self, x, y):
@@ -30,6 +31,12 @@ class FakeWorld:
 
     def idle_seconds(self):
         return self.idle
+
+    def active_window(self):
+        return self.active
+
+    def hour(self):
+        return self.time_of_day
 
     def platforms(self):
         return self.windows + (self.shelves if self.has_tree else [])
@@ -55,6 +62,29 @@ def run(brain, renderer, seconds, seen, dt=1 / 60, draw_every=7):
 def main():
     world, renderer, seen = FakeWorld(), Renderer(1.0), set()
     brain = Brain(world, 1.0, random.Random(1))
+
+    # zoomies: faster than any run, in the sprint art, with plenty of leaps
+    for seed in range(20):
+        cat = Brain(world, 1.0, random.Random(seed))
+        cat.platform, cat.x, cat.y = None, 900, 1032
+        cat.explore = False
+        was_shelves, world.has_tree = world.has_tree, False
+        cat.zoomies()
+        leaps, fastest, poses, last = 0, 0.0, set(), cat.state
+        for _ in range(60 * 40):
+            before, state = cat.x, cat.state
+            cat.update(1 / 60)
+            if state == cat.state == "run":
+                fastest = max(fastest, abs(cat.x - before) * 60)
+                poses.add(cat.pose[0])
+            leaps += cat.state == "air" and last != "air"
+            last = cat.state
+            assert cat.pose in renderer.sprites and 0 <= cat.x <= 1920, (cat.pose, cat.x)
+            if cat.state == "sit":
+                break
+        world.has_tree = was_shelves
+        assert cat.state == "sit" and leaps >= 2 and fastest > 450, (seed, cat.state, leaps, fastest)
+        assert poses == {"scamper"}, poses
 
     # a long unattended life, with the mouse wandering about
     rng = random.Random(2)
@@ -248,7 +278,7 @@ def main():
         cat._enter_sit(60)
         return cat
 
-    for trick in ("spin", "huh", "roll", "knead", "gift", "knock_mug"):
+    for trick in ("spin", "huh", "roll", "gift", "knock_mug"):
         cat = fresh_cat()
         getattr(cat, trick)()
         for _ in range(30):
@@ -323,7 +353,7 @@ def main():
     print(f"belly-up naps: {belly} of 200")
 
     # speech bubbles come only from clicking the cat
-    for trick in ("spin", "huh", "roll", "knead", "gift", "knock_mug", "groom", "loaf",
+    for trick in ("spin", "huh", "roll", "gift", "knock_mug", "groom", "loaf",
                   "sleep", "wake", "stretch", "play", "chase", "zoomies", "come_here"):
         cat = fresh_cat()
         cat.bubble_t = 0.0
@@ -445,9 +475,107 @@ def main():
     run(brain, renderer, 3, seen)
     assert brain.platform is None and brain.y == 1032, (brain.platform, brain.y)
 
-    expected = {"sit", "walk", "run", "crouch", "air", "land", "stretch", "sleep",
+    world.windows, world.has_tree, world.mouse = [], False, (1500, 300)
+
+    # peeking: half behind the edge, then all the way out again
+    cat = fresh_cat()
+    cat.peek()
+    leftmost = cat.x
+    for _ in range(60 * 30):
+        cat.update(1 / 60)
+        seen.add(cat.state)
+        leftmost = min(leftmost, cat.x)
+        if cat.state == "sit":
+            break
+    assert leftmost == 0 and cat.x == 55 and cat.state == "sit", (leftmost, cat.x, cat.state)
+
+    # a mouse turns up: she watches it tucked low, chases it, and catches it
+    for start in (200, 960, 1850):
+        cat = fresh_cat(start)
+        cat.x = start
+        cat.mouse_hunt()
+        story, chasing = [], 0.0
+        slid, last_pose = 0.0, None
+        for _ in range(60 * 30):
+            before = cat.x
+            cat.update(1 / 60)
+            if cat.data.get("phase") == "chase":        # never moving on a frozen frame
+                slid = slid + abs(cat.x - before) if cat.pose == last_pose else 0.0
+                last_pose = cat.pose
+                assert slid < 45, (start, slid, cat.pose, cat.x)
+            seen.add(cat.state)
+            chasing += (cat.data.get("phase") == "chase") / 60
+            assert cat.pose in renderer.sprites and 0 <= cat.x <= 1920, (cat.pose, cat.x)
+            if cat.state != "mousing":
+                break
+            assert 0 <= cat.prey["x"] <= 1920, cat.prey
+            if not story or story[-1] != cat.data["phase"]:
+                story.append(cat.data["phase"])
+            if cat.data["phase"] == "watch":
+                assert cat.pose == ("pounce", 0) and cat.x == start, (cat.pose, cat.x)
+        assert story == ["watch", "chase", "pounce"], (start, story)
+        assert 7.9 < chasing < 20.5, (start, chasing)
+        print(f"mouse chase from {start}: {chasing:.1f}s")
+        assert cat.state == "sit" and cat.prey is None and cat.item["kind"] == "mouse", cat.state
+    cat = fresh_cat()
+    cat.mouse_hunt()
+    cat.pet()                                    # interrupted: the mouse is gone
+    assert cat.prey is None
+
+    # it goes to the window in use, sits, then dozes there
+    world.windows = [(111, 100, 500, 800), (222, 1000, 1600, 650)]
+    world.active = 222
+    cat = fresh_cat()
+    cat.x = 200
+    cat.visit()
+    for _ in range(60 * 30):
+        cat.update(1 / 60)
+        if cat.state == "sleep":
+            break
+    assert cat.state == "sleep" and cat.platform == 222 and cat.y == 650, (cat.state, cat.platform)
+    cat = fresh_cat()
+    cat.explore = False
+    cat.visit()
+    assert cat.state == "sit" and cat.platform is None
+    world.windows, world.active = [], None
+
+    # an hour of work earns one reminder; a break or the setting prevents it
+    for on, idle, expect in ((True, 0.0, 1), (False, 0.0, 0), (True, 400.0, 0)):
+        world.idle = idle
+        cat = fresh_cat()
+        cat.break_reminder, cat.active = on, 3599.0
+        cat._enter_sit(60)
+        reminders, last = 0, 0.0
+        for _ in range(60 * 20):
+            cat.update(1 / 60)
+            assert cat.bubble_t == 0                     # no pop-up text
+            marks = sum(p["kind"] == "!" for p in cat.particles)
+            reminders += marks > last
+            last = marks
+        assert reminders == expect, (on, idle, reminders)
+    world.idle = 0.0
+
+    # at night it naps far more
+    def asleep(hour):
+        world.time_of_day = hour
+        total = 0
+        for seed in range(40):
+            cat = fresh_cat(seed)
+            cat._enter_sit(1)
+            for _ in range(10 * 120):
+                cat.update(.1)
+                total += cat.state == "sleep"
+        return total / (40 * 10 * 120)
+
+    day, night = asleep(14), asleep(2)
+    assert night > day * 1.3, (day, night)
+    print(f"time asleep: {day:.0%} by day, {night:.0%} at night")
+    world.time_of_day = 12
+    world.windows, world.has_tree = [(111, 500, 1100, 700)], True
+
+    expected = {"mousing", "peek", "sit", "walk", "run", "crouch", "air", "land", "stretch", "sleep",
                 "happy", "drag", "chase", "play", "loaf", "groom", "stalk",
-                "spin", "huh", "roll", "knead", "mug"}
+                "spin", "huh", "roll", "mug"}
     assert expected <= seen, expected - seen
     print("all checks passed; states exercised:", ", ".join(sorted(seen)))
 

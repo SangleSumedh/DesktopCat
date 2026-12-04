@@ -90,7 +90,7 @@ class Renderer:
         key = (anim, index if anim in ("sleep", "stretch", "pounce", "roll", "huh") else 0)
         body = self._body(brain.pose, brain.facing, brain.sx, brain.sy)
         if key != self.key:
-            quick = {anim, self.key[0] if self.key else anim} & {"jump", "run", "pounce", "bat"}
+            quick = {anim, self.key[0] if self.key else anim} & {"jump", "run", "pounce", "bat", "scamper"}
             self.previous, self.fade = self.shown, (FADE * 0.5 if quick else FADE)
             self.fade_len = self.fade
             self.key = key

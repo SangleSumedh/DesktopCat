@@ -1,6 +1,6 @@
 # SherryDesk privacy policy
 
-Last updated: 3 December 2026
+Last updated: 4 December 2026
 
 SherryDesk (also distributed as Desktop Cat) is a desktop pet for Windows.
 
@@ -13,7 +13,8 @@ to the developer or anyone else.
 
 - where the mouse pointer is, and how long since you last used the mouse or keyboard
   (not what you type)
-- the position and size of open windows, so it can sit on them, and whether an app is full screen
+- the position and size of open windows and which one you are using, so it can sit on them, and
+  whether an app is full screen
 
 This is used only while the app is running and is never saved or sent anywhere.
 

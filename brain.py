@@ -2,7 +2,8 @@
 
 Coordinates are screen pixels; (x, y) is the point between the cat's paws.
 `world` supplies: floor_at(x, y), x_range(), top_at(x, y), platforms(),
-cursor(), idle_seconds(), tree() -> (x of the cat tree's left trunk, floor y) or None.
+cursor(), idle_seconds(), tree() -> (x of the cat tree's left trunk, floor y) or None,
+active_window() -> id of the window being used, hour() -> 0 to 23.
 Platforms with a negative id are the shelves of the cat tree.
 """
 import bisect
@@ -18,8 +19,8 @@ RUN_SPEED = 340.0
 RUN_STRIDE = 30.0       # distance per run frame
 TAP_GAP = 0.5           # taps closer than this belong together; then they are counted
 BAT_REACH = 106         # ball x minus cat x when the paw taps it
-# frame 1 of the art has mangled hind legs, so it is skipped
-STRETCH = [(0, .6), (2, .55), (3, 1.4), (2, .45), (4, .8)]
+# stand, half down, the full bow, half up, back arched with eyes shut, stand
+STRETCH = [(0, .6), (1, .55), (2, 1.4), (3, .45), (4, 1.0), (5, .7)]
 RESTING = ("sit", "loaf", "sleep", "groom")
 CIRCLES = 3             # times round the cat with the pointer to make it spin
 # the four views of a turn (front, right, back, left): pose and which way it faces
@@ -34,6 +35,16 @@ BEATS = ((0.00, .11), (.14, .26), (.29, .41), (.44, .55), (.58, .71),
          (2.62, 2.74), (2.77, 2.89), (2.91, 3.03), (3.06, 3.18), (3.20, 3.32), (3.35, 3.48))
 BREAK = 0.08            # a silence longer than this is a stop, not just the next note
 SLEEP = (180, 420)      # seconds asleep in one go
+NIGHT = (23, 6)         # sleepy from the first hour until the second
+WORK_SPELL = 3600       # seconds at the computer before it suggests a break
+AWAY = 180              # this long without input counts as having had one
+MOUSE_SPEED = RUN_SPEED * 1.01          # a whisker faster than the cat
+MOUSE_TIRED = 170.0     # once it runs out of puff
+ZOOM_SPEED = 520.0      # flat out, well above an ordinary run
+ZOOM_STRIDE = 36.0      # distance per sprint frame at that speed
+TURN_TIME = 0.18        # her skid when it doubles back
+MOUSE_CHASE = (8, 12)   # seconds it runs before it tires
+PEEK_SLIDE = 0.8        # seconds to slip behind the screen edge, and to come back
 
 
 class Brain:
@@ -59,7 +70,11 @@ class Brain:
         self.meow = False             # set when it has something to say aloud
         self.yarn = None              # dict(x, y, vx, spin)
         self.item = None              # mug, spill or toy mouse lying about
+        self.prey = None              # a live mouse, drawn like an item
         self.easter_eggs = True       # tricks that set themselves off
+        self.night_mode = True
+        self.break_reminder = True
+        self.active = 0.0             # seconds at the computer since the last real break
         self._circle = (None, 0.0, 0.0)       # pointer angle, total turned, since when
         self.clicks = []
         self.taps = 0                 # taps in the current quick run
@@ -72,7 +87,8 @@ class Brain:
         self._last_idle = 0.0
         self.last_touch = 0.0         # when someone last paid attention
         self.next = {"chase": 150.0, "love": 6.0, "startle": 15.0, "curious": 10.0,
-                     "stalk": 240.0, "belly": 20.0, "spin": 0.0}
+                     "stalk": 240.0, "belly": 20.0, "spin": 0.0,
+                     "mouse": 120.0}
         self.teasing = 0.0            # how long the pointer has played near the cat
         self._enter_sit(3.0)
 
@@ -82,6 +98,8 @@ class Brain:
         self.sx = self.sy = 1.0
         if state != "play":
             self.yarn = None
+        if state != "mousing":
+            self.prey = None
         if self.item and self.item["life"] is None and state != "mug" and not self.item["falling"]:
             self.item = None          # interrupted before it got to the mug
 
@@ -127,7 +145,7 @@ class Brain:
     # ------------------------------------------------------- things to do
     def _enter_sit(self, seconds=None):
         self.set_state("sit", dur=seconds or self.rng.uniform(3, 8),
-                       blink=self.rng.uniform(1, 3), love=None, yawn=0.0, tilt=0.0)
+                       blink=self.rng.uniform(1, 3), love=None, yawn=0.0)
 
     def walk_to(self, x, run=False, then=None):
         x = self.clamp_x(x)
@@ -291,13 +309,20 @@ class Brain:
         if self.platform is not None:
             self.get_down(then="zoomies")     # start once on the floor
             return
-        self.zoom_left = self.rng.randint(3, 5)
+        self.zoom_left = self.rng.randint(7, 11)
         self._zoom_leg()
 
     def _zoom_leg(self):
         lo, hi = self.world.x_range()
         far = hi if self.x < (lo + hi) / 2 else lo
         self.walk_to(self.x + (far - self.x) * self.rng.uniform(.4, .8), run=True, then="zoom")
+        length = abs(self.data["target"] - self.x)
+        # most dashes have a leap somewhere in the middle
+        self.data["hop"] = length * self.rng.uniform(.25, .7)             if length > 200 * self.s and self.rng.random() < 0.65 else None
+
+    def _zoom_jump(self, forward, up):
+        self._take_off(self.facing * forward * self.s, -up * self.s, LEAP_GRAVITY * self.s,
+                       "zoom", leap=True)
 
     def come_here(self, run=True):
         cx, _ = self.world.cursor()
@@ -305,6 +330,112 @@ class Brain:
             self.get_down(then="come")
         else:
             self.walk_to(cx, run=run, then="meow")
+
+    def peek(self):
+        """Slip half behind the edge of the screen and watch from there."""
+        if self._busy():
+            return
+        if self.platform is not None:
+            self.get_down(then="peek")
+            return
+        lo, hi = self.world.x_range()
+        # the cat tree has the right-hand corner
+        left = self.world.tree() is not None or self.x < (lo + hi) / 2
+        home = self.clamp_x(lo if left else hi)
+        if abs(self.x - home) > 4:
+            self.walk_to(home, run=abs(self.x - home) > 600 * self.s, then="peek")
+            return
+        self.face(1 if left else -1)
+        self.set_state("peek", home=home, edge=lo if left else hi - 1,
+                       dur=self.rng.uniform(8, 12))
+
+    def _active_spot(self):
+        """The widest uncovered stretch of the title bar of the window in use."""
+        ident = self.world.active_window()
+        spans = [p for p in self.world.platforms()
+                 if p[0] == ident and p[0] >= 0 and p[2] - p[1] >= 140 * self.s]
+        return max(spans, key=lambda p: p[2] - p[1], default=None) if self.explore else None
+
+    def visit(self):
+        """Go and sit on the window being used, and doze off there."""
+        if self._busy():
+            return
+        spot = self._active_spot()
+        if spot is None:                      # maximised, covered, or climbing is off
+            self.emit("?", 45, 125, 1.4)
+            self._enter_sit()
+            return
+        ident, x1, x2, y = spot
+        s = self.s
+        if self.platform == ident:
+            self._settle_on_window()
+            return
+        if self.platform is not None:
+            self.get_down(then="visit")
+            return
+        target = self.clamp_x(max(x1 + 60 * s, min(x2 - 60 * s, self.x)))
+        if abs(target - self.x) < 60 * s:     # right underneath: step aside for a run-up
+            target = self.clamp_x(max(x1 + 60 * s, min(x2 - 60 * s, self.x + 100 * s)))
+        if abs(target - self.x) > 330 * s:
+            side = -1 if self.x < target else 1
+            self.walk_to(target + side * 220 * s, run=True, then="visit")
+        else:
+            self.jump_to(target, y, then="visited")
+
+    def _settle_on_window(self):
+        self._enter_sit(self.rng.uniform(6, 12))
+        self.data["doze"] = True
+
+    def remind(self):
+        """Time for a break: come over, meow and have a good stretch."""
+        if self._busy():
+            return
+        if self.platform is not None:
+            self.get_down(then="remind")
+            return
+        cx, _ = self.world.cursor()
+        side = 1 if cx >= self.x else -1
+        spot = self.clamp_x(cx - side * 110 * self.s)
+        if abs(cx - self.x) > 200 * self.s and abs(spot - self.x) > 4:
+            self.walk_to(spot, run=abs(spot - self.x) > 400 * self.s, then="nudge")
+        else:
+            self.nudge()
+
+    def nudge(self):
+        cx, _ = self.world.cursor()
+        self.face(cx - self.x)
+        self.meow = True
+        self.emit("!", 45, 125, 3.0)
+        self.stretch()
+
+    def watch_activity(self, dt):
+        """Count time at the computer; also called while the cat is hidden."""
+        self.active = 0.0 if self.world.idle_seconds() >= AWAY else self.active + dt
+
+    def is_night(self):
+        start, end = NIGHT
+        return self.night_mode and (self.world.hour() >= start or self.world.hour() < end)
+
+    def mouse_hunt(self):
+        """A mouse turns up: tuck in, watch it, then give chase."""
+        if self._busy():
+            return
+        if self.platform is not None:
+            self.get_down(then="mouse_hunt")
+            return
+        s = self.s
+        lo, hi = self.world.x_range()
+        side = self.rng.choice([-1, 1])
+        if not lo + 40 * s < self.x + side * 450 * s < hi - 40 * s:
+            side = 1 if self.x < (lo + hi) / 2 else -1        # where there is room
+        self.face(side)
+        self.item = None
+        self.hunting = False
+        self.set_state("mousing", phase="watch", p=0.0, dist=0.0,
+                       wait=self.rng.uniform(2.5, 4), run=self.rng.uniform(*MOUSE_CHASE))
+        x = max(lo + 40 * s, min(hi - 40 * s, self.x + side * 300 * s))
+        self.prey = dict(kind="mouse", x=x, y=self.y, facing=-side, age=0.0, life=None,
+                         falling=False)
 
     # ------------------------------------------------------------ tricks
     def spin(self):
@@ -327,12 +458,6 @@ class Brain:
             self.get_down(then="roll")
             return
         self.set_state("roll", dur=self.rng.uniform(6, 9))
-
-    def knead(self, then=None):
-        """Make biscuits."""
-        if self._busy():
-            return
-        self.set_state("knead", dur=self.rng.uniform(3.5, 5), then=then)
 
     def gift(self):
         """Fetch the toy mouse over to the pointer."""
@@ -463,6 +588,8 @@ class Brain:
             return
         if self.state == "air":
             return
+        if self.state == "peek":
+            self.x = self.clamp_x(self.x)     # come all the way out
         self.meow = True
         self.last_touch = self.clock
         quick = bool(self.clicks) and self.clock - self.clicks[-1] < TAP_GAP
@@ -525,6 +652,7 @@ class Brain:
         self.particles = [p for p in self.particles if p["age"] < p["life"]]
         if self.item:
             self._update_item(dt)
+        self.watch_activity(dt)
 
         cx, cy = self.world.cursor()
         speed = math.hypot(cx - self._last_cursor[0], cy - self._last_cursor[1]) / max(dt, 1e-3)
@@ -540,6 +668,10 @@ class Brain:
         self.lift = 0.0
         self._watch_circles()
         self._react(speed)
+        if self.break_reminder and self.active >= WORK_SPELL and not self.hunting \
+                and self.state in RESTING + ("walk",):
+            self.active = 0.0
+            self.remind()
         getattr(self, "_do_" + self.state)(dt)
         # exactly two taps, and no third one followed: go hunting
         if self.taps == 2 and self.clock - self.clicks[-1] >= TAP_GAP:
@@ -612,7 +744,9 @@ class Brain:
     def _decide(self):
         rng, s = self.rng, self.s
         idle = self.world.idle_seconds()
-        sleepy = 0.2 + max(0.0, 0.6 - self.energy) * 6 + (5.0 if idle > 120 else 0)
+        night = self.is_night()
+        sleepy = 0.2 + max(0.0, 0.6 - self.energy) * 6 + (5.0 if idle > 120 else 0) \
+            + (2.5 if night else 0)
         if self.on_tree():
             options = {"sit": 2.0, "loaf": 2.5, "sleep": sleepy + 0.8, "groom": 1.2,
                        "down": 1.3, "climb": 0.7}
@@ -633,23 +767,28 @@ class Brain:
             prey = (self.platform is None and self.clock > self.next["stalk"]
                     and self._pointer_close() and abs(cx - self.x) > 130 * s
                     and self.cursor_speed > 40)
+            window = self._active_spot()
             options = {
-                "walk": 4.0,
-                "run": 0.8 * self.energy,
+                "walk": 2.5 if night else 4.0,
+                "run": (0.3 if night else 0.8) * self.energy,
                 "sit": 2.0,
                 "loaf": 1.0,
                 "groom": 1.0,
                 "stretch": 0.6,
                 "sleep": sleepy,
                 "play": 0.9 * self.energy,
-                "zoomies": 0.25 if self.energy > 0.6 else 0,
+                # at night they can strike however tired it is
+                "zoomies": 0.25 if night or self.energy > 0.6 else 0,
+                "peek": 0.15,
+                "mouse_hunt": 0.25 if self.platform is None and self.energy > 0.3
+                and self.clock > self.next["mouse"] else 0,
+                "visit": 0.35 if window and window[0] != self.platform else 0,
                 "up": 1.0 if reachable else 0,
                 "down": 1.0 if self.platform is not None else 0,
                 "chase": 1.0 if moving else 0,
                 "stalk": 0.5 if prey else 0,
                 "climb": 0.8 if self.world.tree() else 0,
                 "roll": 0.35,
-                "knead": 0.2,
                 "spin": 0.04 if self.easter_eggs else 0,
                 "huh": 0.1 if self.easter_eggs else 0,
                 "knock_mug": 0.06 if self.easter_eggs else 0,
@@ -664,8 +803,6 @@ class Brain:
             self.walk_to(self.x + distance, run=choice == "run")
         elif choice == "sit":
             self._enter_sit()
-        elif choice == "sleep" and self.platform is None and rng.random() < 0.4:
-            self.knead(then="sleep")                    # biscuits before bed
         elif choice == "up":
             self.jump_to(*rng.choice(reachable))
         elif choice == "down":
@@ -673,6 +810,9 @@ class Brain:
         elif choice == "chase":
             self.next["chase"] = self.clock + rng.uniform(240, 480)
             self.chase()
+        elif choice == "mouse_hunt":
+            self.next["mouse"] = self.clock + rng.uniform(600, 1200)
+            self.mouse_hunt()
         elif choice == "stalk":
             self.next["stalk"] = self.clock + rng.uniform(300, 600)
             self.stalk()
@@ -712,12 +852,13 @@ class Brain:
         elif 170 * self.s < near < 380 * self.s and self.cursor_speed > 400 \
                 and self.clock > self.next["curious"]:
             self.next["curious"] = self.clock + 18
-            self.emit("?", 40, 125, 1.4)
-            d["tilt"] = 1.4
-        d["tilt"] -= dt
-        self.pose = ("tilt", 0) if d["tilt"] > 0 else ("sit", frame)
+            self.emit("?", 40, 125, 1.4)         # puzzled; the head tilt is huh()'s alone
+        self.pose = ("sit", frame)
         if self.t > d["dur"]:
-            self._decide()
+            if d.get("doze"):                 # curl up right there on the window
+                self.set_state("sleep", dur=self.rng.uniform(60, 150), z=1.0, belly=False)
+            else:
+                self._decide()
 
     def _do_loaf(self, dt):
         d = self.data
@@ -747,6 +888,8 @@ class Brain:
         dist = self.data["dist"] / self.s
         if anim == "walk":
             return "walk", int(dist / WALK_CYCLE * WALK_FRAMES) % WALK_FRAMES
+        if anim == "scamper":
+            return "scamper", int(dist / ZOOM_STRIDE) % 6
         return "run", int(dist / RUN_STRIDE) % 6
 
     def _do_walk(self, dt, speed=WALK_SPEED, anim="walk"):
@@ -760,12 +903,14 @@ class Brain:
             self.zoom_left -= 1
             if self.zoom_left > 0:
                 self._zoom_leg()
-                if self.rng.random() < 0.5:          # bounce into the next dash
-                    self._take_off(self.facing * 380 * self.s, -620 * self.s,
-                                   LEAP_GRAVITY * self.s, "zoom", leap=True)
+                move = self.rng.random()
+                if move < 0.35:                      # bound into the next dash
+                    self._zoom_jump(420, self.rng.uniform(560, 760))
+                elif move < 0.55:                    # or spring straight up first
+                    self._zoom_jump(40, self.rng.uniform(700, 850))
             else:
                 self._enter_sit(4)
-        elif then in ("present", "knock_mug"):
+        elif then in ("present", "knock_mug", "peek", "visit", "nudge"):
             getattr(self, then)()
         elif then == "meow":
             self.meow = True
@@ -774,7 +919,16 @@ class Brain:
             self._enter_sit(self.rng.uniform(1.5, 4))
 
     def _do_run(self, dt):
-        self._do_walk(dt, RUN_SPEED, "run")
+        if self.data.get("then") != "zoom":
+            self._do_walk(dt, RUN_SPEED, "run")
+            return
+        hop = self.data.get("hop")
+        if hop is not None and self.data["dist"] >= hop and self.zoom_left > 1:
+            self.zoom_left -= 1
+            self._zoom_jump(500, self.rng.uniform(480, 800))
+            self.pose = ("scamper", 0)
+            return
+        self._do_walk(dt, ZOOM_SPEED, "scamper")
 
     def _do_crouch(self, dt):
         self.pose = ("jump", 0)
@@ -797,15 +951,17 @@ class Brain:
         d = self.data
         if d["v0"] is None:                           # a fall or a throw
             return ("jump", 4 if self.vy > 150 * self.s else 2)
+        sprint = "scamper" if d["then"] == "zoom" else "run"
         if d["leap"] and self.t < 0.07:
-            return ("run", 0)                         # hind legs bunch and push
+            return (sprint, 0)                         # hind legs bunch and push
         r = self.vy / d["v0"]
         if r < -0.7:
             return ("jump", 1)
         if r < -0.3:
             return ("jump", 2)
         if r < 0.25:
-            return ("run", 2)                         # fully stretched over the top
+            # fully stretched over the top
+            return ("scamper", 1) if sprint == "scamper" else ("run", 2)
         return ("jump", 3 if r < 0.65 else 4)
 
     def _do_air(self, dt):
@@ -859,7 +1015,7 @@ class Brain:
         if then in ("chase", "zoom"):                 # hit the ground running
             if self.platform is None:
                 self.x = self.clamp_x(self.x + self.data["slide"] * 0.6 * dt)
-            self.pose = ("jump", 4) if self.t < 0.07 else ("run", 0)
+            self.pose = ("jump", 4) if self.t < 0.07                 else ("scamper" if then == "zoom" else "run", 0)
             self.sy = 0.95
             if self.t > 0.14:
                 if then == "chase":
@@ -885,8 +1041,14 @@ class Brain:
             self.rng.choice([self.groom, self._enter_sit])()
         elif then == "come":
             self.come_here()
+        elif then == "visited":
+            if self.platform is not None and self.platform >= 0:
+                self._settle_on_window()
+            else:                                    # the window moved: oh well
+                self._enter_sit()
         elif then in ("sleep", "climb", "play", "zoomies", "chase", "huh", "roll",
-                      "gift", "knock_mug", "belly_nap"):
+                      "gift", "knock_mug", "belly_nap", "peek", "visit", "remind",
+                      "mouse_hunt"):
             getattr(self, then)()
         else:
             self._enter_sit(self.rng.uniform(1, 3))
@@ -937,7 +1099,7 @@ class Brain:
             total += seconds
             if self.t < total:
                 self.pose = ("stretch", frame)
-                if frame == 3:
+                if frame == 2:                # a shiver at the bottom
                     self.sx = 1 + 0.025 * math.sin(self.t * 5)
                 return
         self._enter_sit()
@@ -1089,6 +1251,77 @@ class Brain:
             if d["p"] > 0.8:
                 self._after_touch()
 
+    def _do_mousing(self, dt):
+        d, s, mouse = self.data, self.s, self.prey
+        mouse["age"] += dt
+        mouse["y"] = self.y
+        d["p"] += dt
+        gap = mouse["x"] - self.x
+
+        if d["phase"] == "watch":             # tucked low, not taking her eyes off it
+            self.face(gap)
+            self.pose = ("pounce", 0)
+            if d["p"] > d["wait"] - 0.8:      # the wiggle before she goes
+                self.sx = 1 + 0.03 * math.sin(d["p"] * 34)
+            if int(d["p"] / 0.7) % 3 == 1:    # the mouse has a sniff about
+                mouse["x"] += math.sin(d["p"] * 18) * 14 * s * dt
+            if d["p"] >= d["wait"]:
+                mouse["facing"] = self.facing           # it bolts
+                d.update(phase="chase", p=0.0)
+
+        elif d["phase"] == "chase":
+            lo, hi = self.world.x_range()
+            tired = d["p"] > d["run"]                   # it can't keep that up for ever
+            speed = MOUSE_TIRED if tired else MOUSE_SPEED
+            x = mouse["x"] + mouse["facing"] * speed * s * dt
+            if not lo + 40 * s < x < hi - 40 * s:       # cornered: double back
+                mouse["facing"] = -mouse["facing"]
+                x = max(lo + 40 * s, min(hi - 40 * s, x))
+            mouse["x"] = x
+            mouse["y"] = self.y - abs(math.sin(mouse["age"] * 30)) * 3 * s    # scurrying
+            gap = x - self.x
+            if d["p"] > 0.35:                           # a moment to react
+                if gap * self.facing < -50 * s:         # it slipped past: skid round
+                    self.face(gap)
+                    d["turn"] = TURN_TIME
+                d["turn"] = max(0.0, d.get("turn", 0.0) - dt)
+                before = self.x
+                if not d["turn"]:
+                    self.x = self.clamp_x(self.x + self.facing * RUN_SPEED * s * dt)
+                moved = abs(self.x - before)
+                d["dist"] += moved
+                # legs only go when she does: gathered up while turning or at the wall
+                self.pose = ("scamper", int(d["dist"] / s / RUN_STRIDE) % 6) if moved                     else ("jump", 0)
+            close = 0 < gap * self.facing < 190 * s
+            if tired and (close or d["p"] > d["run"] + 8):
+                self.face(gap)
+                end = self.clamp_x(x - self.facing * 70 * s)
+                d.update(phase="pounce", p=0.0, start=self.x, end=end)
+                mouse["y"] = self.y
+
+        else:                                           # the leap that gets it
+            u = min(1.0, d["p"] / 0.45)
+            self.x = d["start"] + (d["end"] - d["start"]) * u
+            self.lift = 85 * s * math.sin(math.pi * u)
+            self.pose = ("pounce", 2 if u < 0.6 else 3 if u < 1 else 4)
+            if d["p"] > 0.8:                            # got it
+                caught = dict(mouse, x=self.clamp_x(self.x + self.facing * 70 * s), y=self.y,
+                              vx=0.0, vy=0.0, age=0.0, life=8.0)
+                self._enter_sit(6)
+                self.item = caught
+                self.meow = True
+                self.hearts(2)
+
+    def _do_peek(self, dt):
+        d = self.data
+        out = min(1.0, self.t / PEEK_SLIDE, max(0.0, d["dur"] - self.t) / PEEK_SLIDE)
+        self.x = d["home"] + (d["edge"] - d["home"]) * out * out * (3 - 2 * out)
+        blink = self.t % 2.7
+        self.pose = ("sit", 2 if 2.5 < blink < 2.62 else 0)
+        if self.t >= d["dur"]:
+            self.x = d["home"]
+            self._enter_sit(3)
+
     # ------------------------------------------------------- trick states
     def _do_spin(self, dt):
         """Spin, stop to stare, then spin again."""
@@ -1139,15 +1372,6 @@ class Brain:
         self.pose = ("roll", frame)
         if left <= 0:
             self._enter_sit(3)
-
-    def _do_knead(self, dt):
-        self.pose = ("knead", int(self.t / 0.32) % 4)
-        self.sy = 1 - 0.015 * abs(math.sin(self.t * math.pi / 0.32))
-        if self.t > self.data["dur"]:
-            if self.data["then"] == "sleep":
-                self.set_state("sleep", dur=self.rng.uniform(*SLEEP), z=1.0)
-            else:
-                self._enter_sit()
 
     def _do_mug(self, dt):
         """Three slow pushes, with a long look at you in between."""

@@ -15,7 +15,7 @@ full-screen apps, and can be set to let every click pass straight through.
 
 - Click to pet her; double-click and she gives chase
 - Drag her anywhere, even mid-loaf
-- Tricks: the spin, "huh?", belly rubs, making biscuits, presents, and the occasional mug
+- Tricks: the spin, "huh?", belly rubs, presents, and the occasional mug
   pushed off a ledge
 - Optional purring, meows and quiet background music, all off until you turn them on
 - Three sizes

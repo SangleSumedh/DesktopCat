@@ -29,9 +29,13 @@ All of these are also in the right-click menu under **Tricks**.
 | Pick it up and shake it | lands with a "huh?" |
 | Rest the pointer on it while it sits | rolls over for a belly rub |
 | Come back after a while away | sometimes brings you a toy mouse |
+| **Tricks → Peekaboo** | slips half behind the screen edge and watches you |
+| **Tricks → Sit on my window** | jumps onto the window you are using, then dozes there |
+| **Tricks → Chase a mouse** (now and then on its own) | tucks in and watches the mouse, then chases and pounces on it |
+| Work for an hour without a three-minute pause | comes over, meows and stretches: time for a break |
 
 Naps are curled up or belly up, half and half (it hops off the cat tree to sprawl), and last three to seven
-minutes. It also kneads before some naps and, rarely, says "huh?" or pushes a mug over.
+minutes. Rarely, it also says "huh?" or pushes a mug over.
 Tick **Sounds** in the menu (off by default) to hear it: purring while it
 loafs or sleeps, a meow when you click or pick it up and when it greets you, and sounds for the
 spin and huh tricks.
@@ -39,6 +43,9 @@ Tick **Background music** (also off by default) for quiet looping music at 3% vo
 while the cat is hidden.
 **Surprise me with easter eggs** in the menu turns off the circling, shaking, gift and rare
 random tricks.
+From 11 pm to 6 am it naps more and can still get the zoomies (**Sleepy at night** in the menu).
+**Remind me to take breaks** turns the hourly reminder off. The window visit needs a window that
+isn't maximised, with **Climb on windows** ticked.
 
 On its own it walks, runs, sits, blinks, loafs, grooms, stretches, plays with its ball, chases the
 cursor now and then, climbs the cat tree (it appears in the far right corner only
@@ -98,6 +105,11 @@ To build `dist/DesktopCat.exe` from source:
 pip install pyinstaller pillow numpy
 python build.py
 ```
+
+## Licence
+
+The code is under the [MIT License](LICENSE). The cat artwork is all rights reserved, and the
+Pixabay audio keeps its own licence (see Credits).
 
 ## Credits
 
