@@ -25,8 +25,11 @@ STRIPS = {
     "play": ("cat_paw_play_sprite_strip.jpg", 6, 78, "hind"),
     "jump": ("catsprite5.png", 6, 176, "centre"),
     "sleep": ("cat_sleep_sprite_strip.jpg", 4, 106, "centre"),
-    "run": ("cat_sprint_sprite_strip.jpg", 6, 47, "nose"),
+    "run": ("cat_sprint_strip.png", 6, 151, "nose"),
 }
+# a sheet laid out as a grid is read row by row; this reorders those frames
+# (run: 0 must be a gathered push-off and 2 the full stretch, for leaps)
+ORDER = {"run": (0, 3, 1, 2, 4, 5)}
 STRIPS["scamper"] = ("cat_scamper_strip.png", 6, 97, "centre")    # after the mouse
 STRIPS["pounce"] = ("cat_pounce_strip.webp", 6, 86, "centre")
 STAND = ("catsprite1.png", 509)
@@ -35,7 +38,18 @@ BAT_GROUND, BAT_BALL = 714, (886, 612, 996, 720)
 BALL_SIZE, TREE_HEIGHT = 34 * RES, 260 * RES
 # in art/cat_tree.webp pixels: where paws rest on each shelf (x, y), and the trunk's left face
 SHELVES = [(545, 60), (800, 318), (370, 449)]
+BOARDS = [(340, 743), (609, 968), (255, 479)]       # each shelf's board, left and right ends
 TRUNK_X = 484
+# The other trees, art/trees/<id>.png, in the order the menu lists them. In
+# their art's pixels: each shelf as (left, right, y where paws rest), and the
+# trunk's left face; then the height to draw the tree at, in base units.
+TREES = {
+    "rustic": ("Rustic log", [(575, 1150, 440), (1064, 1530, 925), (200, 665, 1276)], 720, 270),
+    "birch": ("Birch", [(425, 915, 380), (942, 1321, 880), (400, 840, 1370)], 516, 290),
+    "walnut": ("Walnut", [(425, 915, 380), (942, 1321, 880), (400, 840, 1370)], 516, 290),
+    "condo": ("Condo", [(1315, 1754, 322), (622, 1116, 710), (1160, 1700, 905)], 1460, 230),
+    "cosy": ("Cosy bed", [(470, 1258, 674), (1110, 1480, 1086), (180, 640, 1228)], 498, 270),
+}
 # the ball itself in art/props.png, without its loose ends (they look odd rolling)
 BALL_CIRCLE = (258, 534, 1020, 1296)
 
@@ -107,9 +121,41 @@ def ball():
     return Image.fromarray(shrink(np.array(img), BALL_SIZE / img.width))
 
 
-def cat_tree():
-    """The tree, plus where its shelves are (base units from its bottom centre)."""
-    art = keyed("cat_tree.webp")
+# trees whose art is recoloured: id -> (the art, which pixels, new colours dark to light)
+RECOLOURED = {
+    "walnut": ("birch", "wood", [(38, 22, 14), (74, 45, 28), (112, 72, 45), (150, 104, 68)]),
+    # the cream plush was too bright to sit beside all day: forest green
+    "condo": ("condo", "fabric", [(34, 42, 36), (58, 72, 61), (84, 101, 87), (112, 130, 114)]),
+}
+
+
+def recoloured(art, part, stops):
+    """Each pixel of `part` takes the colour on `stops` that its lightness
+    picks, so grain, pile and shading stay. "wood" is every warm pixel (the
+    birch's cushion stays green); "fabric" the pale, unsaturated ones (the
+    condo's sisal posts and doorway stay)."""
+    hsv = np.array(Image.fromarray(art[..., :3]).convert("HSV")).astype(int)
+    hue, sat = hsv[..., 0] * 360 // 255, hsv[..., 1] / 255
+    lum = art[..., :3].astype(float) @ [0.299, 0.587, 0.114] / 255
+    if part == "wood":
+        where = (hue < 60) | (hue > 340)
+    else:
+        where = (sat < 0.3) & (lum > 0.45)
+    where &= art[..., 3] > 0
+    lo, hi = np.percentile(lum[where], [2, 98])
+    t = np.clip((lum - lo) / (hi - lo), 0, 1) * (len(stops) - 1)
+    i = np.minimum(t.astype(int), len(stops) - 2)
+    ramp, f = np.array(stops, float), (t - i)[..., None]
+    out = art.copy()
+    out[where, :3] = (ramp[i] * (1 - f) + ramp[i + 1] * f)[where].astype(np.uint8)
+    return out
+
+
+def cat_tree(name="cat_tree.webp", shelves=None, trunk=TRUNK_X, height=TREE_HEIGHT, recolour=None):
+    """A tree, plus where its shelves are (base units from its bottom centre)."""
+    art = keyed(name)
+    if recolour:
+        art = recoloured(art, *recolour)
     small = shrink(art, 0.25)
     ys, xs = max(components(small[..., 3] > 40), key=lambda c: len(c[0]))
     box = (xs.min() * 4 - 4, ys.min() * 4 - 4, xs.max() * 4 + 8, ys.max() * 4 + 8)
@@ -117,12 +163,45 @@ def cat_tree():
     region[box[1]:box[3], box[0]:box[2]] = art[box[1]:box[3], box[0]:box[2]]
     left, top, right, bottom = Image.fromarray(region).getchannel("A").point(
         lambda v: 255 if v > 40 else 0).getbbox()
-    k = TREE_HEIGHT / (bottom - top)
+    k = height / (bottom - top)
     img = Image.fromarray(shrink(region[top:bottom, left:right], k))
     base, middle = k / RES, (left + right) / 2
-    layout = {"shelves": [[(x - middle) * base, (bottom - y) * base] for x, y in SHELVES],
-              "trunk": (TRUNK_X - middle) * base}
+    # each shelf: [x, y, half the width paws may use, board's left end, its right end]
+    if shelves is None:                        # the original: one width for all
+        spots = [[(x - middle) * base, (bottom - y) * base, 38,
+                  (x0 - middle) * base, (x1 - middle) * base]
+                 for (x, y), (x0, x1) in zip(SHELVES, BOARDS)]
+    else:                                      # paws stay a little inside the edges
+        spots = [[((x0 + x1) / 2 - middle) * base, (bottom - y) * base,
+                  max(24.0, (x1 - x0) / 2 * base - 6), (x0 - middle) * base,
+                  (x1 - middle) * base] for x0, x1, y in shelves]
+    layout = {"shelves": spots, "trunk": (trunk - middle) * base}
     return img, layout
+
+
+def cat_trees():
+    """frames/tree_<n>.png for every tree, and tree.json: their names and layouts."""
+    img, layout = cat_tree()
+    img.save(OUT / "tree_0.png")
+    found = [dict(id="classic", name="Classic", **layout)]
+    for n, (ident, (name, shelves, trunk, height)) in enumerate(TREES.items(), 1):
+        source, *recolour = RECOLOURED.get(ident, (ident,))
+        img, layout = cat_tree(f"trees/{source}.png", shelves, trunk, height * RES, recolour)
+        img.save(OUT / f"tree_{n}.png")
+        found.append(dict(id=ident, name=name, **layout))
+    (OUT / "tree.json").write_text(json.dumps(found, indent=1))
+
+
+def reading_order(blobs):
+    """Blobs row by row (top first), each row left to right."""
+    blobs = sorted(blobs, key=lambda c: c[0].mean())
+    gap = 0.5 * float(np.median([c[0].max() - c[0].min() for c in blobs]))
+    rows = [[blobs[0]]]
+    for b in blobs[1:]:
+        if b[0].mean() - rows[-1][-1][0].mean() > gap:
+            rows.append([])
+        rows[-1].append(b)
+    return [b for row in rows for b in sorted(row, key=lambda c: c[1].min())]
 
 
 def cats(name, count, head):
@@ -132,7 +211,7 @@ def cats(name, count, head):
     if len(blobs) < count or len(blobs[-1][0]) < 0.3 * len(blobs[0][0]):
         raise SystemExit(f"{name}: could not find {count} separate cats")
     out = []
-    for ys, xs in sorted(blobs, key=lambda c: c[1].min()):
+    for ys, xs in reading_order(blobs):
         mask = np.zeros(sheet.shape[:2], bool)
         mask[ys, xs] = True
         for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):     # keep soft edges
@@ -219,6 +298,7 @@ def main():
     frames = {}
     for anim, (name, count, head, kind) in STRIPS.items():
         images = cats(name, count, head)
+        images = [images[i] for i in ORDER.get(anim, range(count))]
         points = [anchor(i, kind) for i in images]
         # centre the row on the canvas without breaking the common anchor
         shift = float(np.median([i.width / 2 - p for i, p in zip(images, points)]))
@@ -235,9 +315,7 @@ def main():
     item("mug.png", height=32).save(OUT / "mug_0.png")
     item("mug_spilled.png", width=52, keep_all=True).save(OUT / "spill_0.png")
     item("toy_mouse.png", width=54).save(OUT / "mouse_0.png")
-    tree, layout = cat_tree()
-    tree.save(OUT / "tree_0.png")
-    (OUT / "tree.json").write_text(json.dumps(layout))
+    cat_trees()
 
     # Contact sheet for eyeballing the result (every 4th walk frame).
     rows = [(a, f[::4] if a == "walk" else f) for a, f in frames.items()]
@@ -250,4 +328,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if sys.argv[1:] == ["trees"]:              # just the trees; leaves the cat alone
+        cat_trees()
+    else:
+        main()

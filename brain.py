@@ -15,10 +15,12 @@ from walk_rig import CYCLE as WALK_CYCLE, FRAMES as WALK_FRAMES
 GRAVITY = 1900.0
 LEAP_GRAVITY = 1500.0   # long hunting leaps hang in the air a little
 WALK_SPEED = 55.0
-RUN_SPEED = 340.0
-RUN_STRIDE = 30.0       # distance per run frame
+RUN_SPEED = 440.0
+RUN_STRIDE = 39.0       # distance per run frame
 TAP_GAP = 0.5           # taps closer than this belong together; then they are counted
 BAT_REACH = 106         # ball x minus cat x when the paw taps it
+MUG_HALF, MUG_TALL = 17, 32    # the mug's half width and height
+MUG_PAW = 67            # mug x minus cat x when the sitting swat (play) reaches it
 # stand, half down, the full bow, half up, back arched with eyes shut, stand
 STRETCH = [(0, .6), (1, .55), (2, 1.4), (3, .45), (4, 1.0), (5, .7)]
 RESTING = ("sit", "loaf", "sleep", "groom")
@@ -40,8 +42,8 @@ WORK_SPELL = 3600       # seconds at the computer before it suggests a break
 AWAY = 180              # this long without input counts as having had one
 MOUSE_SPEED = RUN_SPEED * 1.01          # a whisker faster than the cat
 MOUSE_TIRED = 170.0     # once it runs out of puff
-ZOOM_SPEED = 520.0      # flat out, well above an ordinary run
-ZOOM_STRIDE = 36.0      # distance per sprint frame at that speed
+ZOOM_SPEED = 670.0      # flat out, well above an ordinary run
+ZOOM_STRIDE = 46.0      # distance per sprint frame at that speed
 TURN_TIME = 0.18        # her skid when it doubles back
 MOUSE_CHASE = (8, 12)   # seconds it runs before it tires
 PEEK_SLIDE = 0.8        # seconds to slip behind the screen edge, and to come back
@@ -482,8 +484,12 @@ class Brain:
         self.hearts(3)
 
     def knock_mug(self):
-        """Look at you. Push the mug off. Look at you again."""
+        """Look at you. Push the mug off. Look at you again. Up on the cat
+        tree when it's out (the higher the better), else off a window or
+        just over on the floor."""
         if self._busy():
+            return
+        if self.world.tree() is not None and self._mug_on_tree():
             return
         if self.on_tree():
             self.get_down(then="knock_mug")
@@ -507,13 +513,209 @@ class Brain:
         self.item = dict(kind="mug", x=self.x + side * (BAT_REACH - 4) * s, y=self.y, vx=0.0,
                          vy=0.0, age=0.0, life=None, falling=False, facing=side)
 
+    def _mug_spots(self):
+        """Shelves the mug can go off: (shelf, which way, its edge, where the
+        cat sits, where the mug starts, whether it falls clear to the floor)."""
+        s, found = self.s, []
+        boards = getattr(self.world, "boards", {})
+        lo, hi = self.world.x_range()
+        shelves = self.shelves()
+        inward = 1 if self.world.tree()[0] < (lo + hi) / 2 else -1     # off the screen's side
+        for shelf in shelves:
+            ident, x1, x2, y = shelf
+            left, right = boards.get(ident, (x1 - 6 * s, x2 + 6 * s))
+            for side, edge in ((-1, left), (1, right)):
+                if side != inward:                       # never off the screen's edge
+                    continue
+                cat = min(x2, max(x1, edge - side * (MUG_HALF + 3 + MUG_PAW) * s))
+                mug = cat + side * MUG_PAW * s
+                if side * (edge - mug) < 6 * s:          # no room for her and the mug
+                    continue
+                near, far = sorted((edge, edge + side * 70 * s))
+                if not lo < near and far < hi:
+                    continue
+                clear = not any(other[3] > y and boards.get(other[0], other[1:3])[0] < far
+                                and boards.get(other[0], other[1:3])[1] > near
+                                for other in shelves if other[0] != ident)
+                found.append((shelf, side, edge, cat, mug, clear))
+        return found
+
+    def _mug_on_tree(self):
+        """Get to a good shelf, or start pushing if already there. False when
+        no shelf will do (then the mug goes elsewhere)."""
+        s = self.s
+        if not self.shelves():                           # only there once we're near
+            tree = self.world.tree()
+            near = self.clamp_x(tree[0] - 150 * s)
+            if self.platform is not None:
+                self.get_down(then="knock_mug")
+            elif abs(self.x - near) > 5:
+                self.walk_to(near, run=abs(self.x - near) > 600 * s, then="knock_mug")
+            else:
+                return False                             # here, and still no shelves
+            return True
+        spots = self._mug_spots()
+        if not spots:
+            return False
+        mine = [p for p in spots if p[0][0] == self.platform]
+        if mine and abs(self.x - mine[0][3]) < 8 * s:    # in place: begin
+            shelf, side, edge, cat, mug, _ = mine[0]
+            self.x = cat
+            self.face(side)
+            self.set_state("mug", pushes=0, edge=edge, shelf=True)
+            self.item = dict(kind="mug", x=mug, y=shelf[3], vx=0.0, vy=0.0, age=0.0,
+                             life=None, falling=False, facing=-side, goal=None)
+            return True
+        if mine:                  # straight there: walk_to keeps clear of the ends
+            if self.state == "walk" and self.data.get("then") == "knock_mug":
+                self.x = mine[0][3]                      # (didn't make it: never loop)
+                return self._mug_on_tree()
+            self.face(mine[0][3] - self.x)
+            self.set_state("walk", target=mine[0][3], then="knock_mug", dist=0.0)
+            return True
+        if self.platform is not None and not self.on_tree():
+            self.get_down(then="knock_mug")
+            return True
+        # the higher the shelf, the better the drop; best of all, all the way down
+        shelf, side, edge, cat, mug, _ = max(
+            spots, key=lambda p: -p[0][3] + 150 * s * p[5] + self.rng.uniform(0, 60 * s))
+        if self.platform is None and abs(cat - self.x) > 330 * s:
+            away = -1 if self.x < cat else 1
+            self.walk_to(cat + away * 220 * s, run=True, then="knock_mug")
+        else:
+            self.jump_to(cat, shelf[3], then="knock_mug")
+        return True
+
     def _spill(self):
         self.item.update(kind="spill", falling=False, vx=0.0, vy=0.0, age=0.0, life=6.0)
+
+    # the mug going over a shelf's edge: it tips round the corner, then falls
+    # turning as fast as it was when it left, eased so it lands on its side
+    def _tip(self, item):
+        s = self.s
+        side = -item["facing"]                     # the mug faces back at the cat
+        item.update(falling=True, turn=0.06, spin=1.6, side=side, free=False,
+                    pivot=(item["x"], item["y"]), drops=item.get("drops", []), spilt=0)
+
+    def _tumble(self, item, dt):
+        s, g = self.s, GRAVITY * self.s
+        side, half = item["side"], MUG_TALL / 2 * s
+        if not item["free"]:                       # pivoting on the edge
+            # a box toppling off a corner: its weight pulls it round faster
+            item["spin"] += 0.75 * g / half * math.sin(item["turn"]) * dt
+            item["turn"] += item["spin"] * dt
+            px, py = item["pivot"]
+            item["cx"] = px + side * half * math.sin(item["turn"])
+            item["cy"] = py - half * math.cos(item["turn"])
+            if item["turn"] >= 0.7:                # off the corner: let go
+                w, a = item["spin"], item["turn"]
+                item.update(free=True, vx=side * (w * half * math.cos(a) + 45 * s),
+                            vy=w * half * math.sin(a))
+                # land on its side (a quarter or three quarters round): the
+                # one nearest its natural spin, reached by easing that spin
+                floor = self._mug_lands(item) - MUG_HALF * s
+                drop = max(floor - item["cy"], 1.0)
+                t = (-item["vy"] + math.sqrt(item["vy"] ** 2 + 2 * g * drop)) / g
+                natural = a + w * t
+                rest = min((math.pi / 2, 1.5 * math.pi, 2.5 * math.pi),
+                           key=lambda r: abs(r - natural) if r > a + 0.3 else 99)
+                item.update(spin=(rest - a) / t, rest=rest)
+        else:
+            item["vy"] += g * dt
+            item["cx"] += item["vx"] * dt
+            item["cy"] += item["vy"] * dt
+            item["turn"] += item["spin"] * dt
+            floor = item["lands"]
+            if item["cy"] >= floor - MUG_HALF * s:
+                self._landed(item, floor)
+                return
+        # the coffee pours out once the cup leans far enough: ~35 drops a
+        # second, however often frames come
+        if item["turn"] > 0.85:
+            item["pour"] = item.get("pour", 0.0) + 35 * dt
+        while item.get("pour", 0.0) >= 1 and item["spilt"] < 22:
+            item["pour"] -= 1
+            item["spilt"] += 1
+            a, push = item["turn"], 70 * s
+            mx = item["cx"] + side * half * math.sin(a)
+            my = item["cy"] - half * math.cos(a)
+            item["drops"].append([mx, my, item.get("vx", 0.0) + side * push * math.sin(a)
+                                  + self.rng.uniform(-25, 25) * s,
+                                  item.get("vy", 0.0) - push * math.cos(a)
+                                  + self.rng.uniform(-25, 25) * s,
+                                  self.rng.choice((3, 3, 4))])
+
+    def _mug_lands(self, item):
+        """Where the falling mug comes down: the first board under its path
+        (a lower shelf), else the floor. Kept in item["lands"]."""
+        s, g = self.s, GRAVITY * self.s
+        boards = getattr(self.world, "boards", {})
+        floor = self.world.floor_at(item["cx"], item["cy"])
+        lands = floor
+        for ident, x1, x2, y in sorted(self.shelves(), key=lambda p: p[3]):
+            drop = y - MUG_HALF * s - item["cy"]
+            if drop <= 0 or y >= floor:
+                continue
+            t = (-item["vy"] + math.sqrt(item["vy"] ** 2 + 2 * g * drop)) / g
+            x = item["cx"] + item["vx"] * t
+            left, right = boards.get(ident, (x1, x2))
+            if left + 6 * s < x < right - 6 * s:
+                lands = y
+                break
+        item["lands"] = lands
+        return lands
+
+    def _landed(self, item, floor):
+        """Thud: on its side in a puddle, coffee splashing out."""
+        s = self.s
+        mouth = 1 if round((item["rest"] - math.pi / 2) / math.pi) % 2 == 0 else -1
+        side = item["side"] * mouth                # which way the mouth points
+        for _ in range(12):
+            item["drops"].append([item["cx"] + side * 14 * s, floor - 4 * s,
+                                  side * self.rng.uniform(30, 170) * s + self.rng.uniform(-40, 40) * s,
+                                  -self.rng.uniform(140, 300) * s, self.rng.choice((3, 3, 4))])
+        x = item["cx"] + side * 8 * s              # the spill picture's cup is off-centre
+        for key in ("turn", "spin", "pivot", "free", "rest", "cx", "cy", "goal", "tips", "pour", "lands"):
+            item.pop(key, None)
+        item["on_shelf"] = floor < self.world.floor_at(x, floor - 1)
+        item.update(x=x, y=floor, kind="spill", facing=side, falling=False, vx=0.0, vy=0.0, age=0.0, life=6.0)
+
+    def _update_drops(self, item, dt):
+        """Drops of coffee in flight: [x, y, vx, vy, size]; gone when they land."""
+        drops = item.get("drops")
+        if not drops:
+            return
+        g = GRAVITY * self.s
+        boards = getattr(self.world, "boards", {})
+        shelves = [(boards.get(p[0], p[1:3]), p[3]) for p in self.shelves()]
+        kept = []
+        for d in drops:
+            before = d[1]
+            d[3] += g * dt
+            d[0] += d[2] * dt
+            d[1] += d[3] * dt
+            if d[1] >= self.world.floor_at(d[0], d[1]):
+                continue
+            if any(before < y <= d[1] and left < d[0] < right for (left, right), y in shelves):
+                continue                                 # landed on a shelf
+            kept.append(d)
+        item["drops"] = kept
 
     def _update_item(self, dt):
         item = self.item
         item["age"] += dt
-        if item["falling"]:
+        self._update_drops(item, dt)
+        if item.get("goal") is not None and not item["falling"]:     # being slid along
+            step = 110 * self.s * dt
+            gap = item["goal"] - item["x"]
+            item["x"] = item["goal"] if abs(gap) <= step else item["x"] + math.copysign(step, gap)
+            if item["x"] == item["goal"]:
+                item["goal"] = None
+                if item.get("tips"):
+                    self._tip(item)
+        if item.get("turn") is not None:
+            self._tumble(item, dt)
+        elif item["falling"]:
             item["vy"] += GRAVITY * self.s * dt
             floor = self.world.floor_at(item["x"], item["y"])
             item["y"] = min(floor, item["y"] + item["vy"] * dt)
@@ -521,6 +723,8 @@ class Brain:
             if item["y"] >= floor:
                 self._spill()
         elif item["life"] is not None and item["age"] > item["life"]:
+            self.item = None
+        elif item.get("on_shelf") and not self.shelves():   # the tree's gone: so is it
             self.item = None
 
     def _watch_circles(self):
@@ -1381,7 +1585,10 @@ class Brain:
         for number, start in enumerate(starts):
             u = self.t - start
             if 0 <= u < 0.7:
-                self.pose = ("bat", 0) if 0.2 <= u < 0.55 else ("pounce", 4)
+                if d.get("shelf"):                     # sitting: a paw out to it
+                    self.pose = ("play", 1) if 0.2 <= u < 0.55 else ("play", 2)
+                else:
+                    self.pose = ("bat", 0) if 0.2 <= u < 0.55 else ("pounce", 4)
                 if u >= 0.28 and d["pushes"] == number and item:
                     d["pushes"] += 1
                     self._push_mug(last=number == len(starts) - 1)
@@ -1392,6 +1599,13 @@ class Brain:
 
     def _push_mug(self, last):
         item, edge, side = self.item, self.data["edge"], self.facing
+        if self.data.get("shelf"):                 # slide it along to the edge
+            room = side * (edge - item["x"])
+            if last:
+                item.update(goal=edge, tips=True)
+            else:
+                item["goal"] = item["x"] + side * min(room * 0.3, 8 * self.s)
+            return
         if not last:
             item["x"] += side * 7 * self.s
         elif edge is None:
